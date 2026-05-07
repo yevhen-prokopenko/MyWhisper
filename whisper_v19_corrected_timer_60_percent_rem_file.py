@@ -65,101 +65,81 @@ def is_apple_silicon():
     import platform
     return platform.system() == "Darwin" and platform.machine() == "arm64"
 
-def get_key():
-    import sys
-    import select
-    import platform
-    if platform.system() != "Darwin":
-        return sys.stdin.read(1)
-    
-    import termios
-    import tty
-    fd = sys.stdin.fileno()
-    old_settings = termios.tcgetattr(fd)
-    try:
-        tty.setraw(sys.stdin.fileno())
-        ch = sys.stdin.read(1)
-        if ch == '\x1b':
-            dr, _, _ = select.select([sys.stdin], [], [], 0.05)
-            if dr:
-                ch += sys.stdin.read(2)
-    finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
-    return ch
-
 def get_timed_choice(title, options, default_index, timeout=10):
     import time
     import sys
     import select
-    from rich.live import Live
-    from rich.table import Table
-    from rich.panel import Panel
-    from rich.progress import Progress, BarColumn, TextColumn
-    from rich.console import Group
+    import os
+    import termios
+    import tty
     
-    if not console:
-        start = time.time()
-        while time.time() - start < timeout:
-            print(f"\r{title} [1-{len(options)}] (Автовыбор в {int(timeout - (time.time() - start))}с): ", end="", flush=True)
-            r, _, _ = select.select([sys.stdin], [], [], 1)
-            if r:
-                res = sys.stdin.readline().strip()
-                if res.isdigit() and 1 <= int(res) <= len(options):
-                    return options[int(res)-1][1]
-        return options[default_index][1]
-
     selected_index = default_index
     start_time = time.time()
+    user_interacted = False
+    last_state = None
     
-    with Live(auto_refresh=True, console=console, transient=True) as live:
+    fd = sys.stdin.fileno()
+    old_settings = termios.tcgetattr(fd)
+    
+    try:
+        # Переводим терминал в режим захвата клавиш ОДИН РАЗ на все время выбора
+        tty.setcbreak(fd)
+        
         while True:
             elapsed = time.time() - start_time
-            remaining = max(0, timeout - elapsed)
+            remaining = int(max(0, timeout - elapsed))
             
-            if remaining <= 0:
-                break
-            
-            table = Table.grid(padding=(0, 1))
-            for i, (label, value) in enumerate(options):
-                prefix = "» " if i == selected_index else "  "
-                style = "bold cyan" if i == selected_index else "white"
+            # Перерисовываем экран только при изменениях
+            state = (selected_index, remaining, user_interacted)
+            if state != last_state:
+                os.system('clear')
+                print(f"\n[?] {title}")
+                print("-" * 45)
+                for i, (label, value) in enumerate(options):
+                    prefix = " > " if i == selected_index else "   "
+                    suffix = " (АВТОМАТИЧЕСКИ)" if i == default_index and not user_interacted else ""
+                    print(f"{prefix}{label}{suffix}")
+                print("-" * 45)
                 
-                if i == default_index:
-                    display_label = f"{label} [dim yellow](ПО УМОЛЧАНИЮ)[/]"
+                if not user_interacted:
+                    print(f"Автовыбор через: {remaining}с")
+                    print("Стрелки ВВЕРХ/ВНИЗ или ЦИФРЫ - выбор, Enter - подтвердить")
                 else:
-                    display_label = label
-                table.add_row(f"[{style}]{prefix}{display_label}[/]")
-            
-            progress = Progress(
-                TextColumn("[bold yellow]Автовыбор через: {task.fields[remaining]:.1f}с"),
-                BarColumn(bar_width=40, pulse_style="yellow"),
-                console=console
-            )
-            progress.add_task("", total=timeout, completed=elapsed, remaining=remaining)
-            
-            panel = Panel(
-                Group(table, "", progress),
-                title=f"[bold blue]? {title}",
-                subtitle="[dim]Стрелки для выбора, Enter - подтвердить, Цифры - быстрый выбор[/]",
-                border_style="blue",
-                padding=(1, 2)
-            )
-            live.update(panel)
-            
-            dr, _, _ = select.select([sys.stdin], [], [], 0.1)
-            if dr:
-                key = get_key()
-                if key in ['\r', '\n']:
+                    print("РУЧНОЙ РЕЖИМ (таймер остановлен)")
+                    print("Нажмите Enter для подтверждения выбора")
+                last_state = state
+
+            if not user_interacted and elapsed >= timeout:
+                return options[default_index][1]
+
+            # Ожидание ввода без блокировки
+            rlist, _, _ = select.select([sys.stdin], [], [], 0.1)
+            if rlist:
+                user_interacted = True
+                char = sys.stdin.read(1)
+                
+                if char in ['\r', '\n']:
                     return options[selected_index][1]
-                elif key == '\x1b[A': # Up
-                    selected_index = (selected_index - 1) % len(options)
-                elif key == '\x1b[B': # Down
-                    selected_index = (selected_index + 1) % len(options)
-                elif key.isdigit():
-                    idx = int(key) - 1
-                    if 0 <= idx < len(options):
-                        return options[idx][1]
-        return options[selected_index][1]
+                
+                elif char == '\x1b': # Начало escape-последовательности (стрелки)
+                    # Читаем следующие символы (обычно [A или [B)
+                    r2, _, _ = select.select([sys.stdin], [], [], 0.05)
+                    if r2:
+                        seq = sys.stdin.read(2)
+                        if seq in ['[A', 'OA']: # Вверх
+                            selected_index = (selected_index - 1) % len(options)
+                        elif seq in ['[B', 'OB']: # Вниз
+                            selected_index = (selected_index + 1) % len(options)
+                
+                elif char.isdigit():
+                    val = int(char) - 1
+                    if 0 <= val < len(options):
+                        selected_index = val
+            
+    finally:
+        # ОБЯЗАТЕЛЬНО возвращаем терминал в нормальный режим
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+        print("\n")
 
 def print_preview(text, limit=1000):
     if not text: return
@@ -186,21 +166,27 @@ def get_unique_path(path):
             return new_path
         counter += 1
 
-def move_to_remove_folder(audio_file):
+def move_to_remove_folder(audio_file, rel_path=None):
     try:
         script_dir = os.path.dirname(os.path.abspath(__file__))
         remove_folder = os.path.join(script_dir, "files_to_remove")
         
-        if not os.path.exists(remove_folder):
-            os.makedirs(remove_folder)
-            print_step(f"Создана папка: {remove_folder}")
+        if rel_path:
+            # Используем относительный путь для сохранения структуры
+            destination = os.path.join(remove_folder, rel_path)
+            dest_dir = os.path.dirname(destination)
+            if not os.path.exists(dest_dir):
+                os.makedirs(dest_dir)
+        else:
+            if not os.path.exists(remove_folder):
+                os.makedirs(remove_folder)
+            filename = os.path.basename(audio_file)
+            destination = os.path.join(remove_folder, filename)
         
-        filename = os.path.basename(audio_file)
-        destination = os.path.join(remove_folder, filename)
-        destination = get_unique_path(destination) # Предотвращаем конфликт при перемещении
+        destination = get_unique_path(destination)
         
         shutil.move(audio_file, destination)
-        print_step(f"Файл {filename} перемещен в 'files_to_remove'")
+        print_step(f"Файл {os.path.basename(audio_file)} перемещен в 'files_to_remove'", style="dim")
         return True
     except Exception as e:
         print_step(f"Ошибка при перемещении файла {audio_file}: {e}")
@@ -241,6 +227,11 @@ def get_audio_duration_seconds(audio_file):
             return len(audio) / 1000.0
         except:
             return 0
+
+def format_seconds(seconds):
+    """Преобразует секунды в формат ЧЧ:ММ:СС"""
+    return str(timedelta(seconds=int(seconds)))
+
 
 def convert_audio_if_needed(audio_file):
     file_format = audio_file.split('.')[-1].lower()
@@ -293,7 +284,7 @@ def transcribe_with_mlx(audio_path, language):
     )
     return result['text'].strip()
 
-def run_transcription_pass(audio_file, model_config, language, strict_mode):
+def run_transcription_pass(audio_file, model_config, language, strict_mode, rel_path=None, output_strategy="1"):
     # model_config: {'engine': 'cpp'|'py', 'model': obj, 'name': str, 'suffix': str}
     engine = model_config['engine']
     model_obj = model_config['model']
@@ -305,7 +296,7 @@ def run_transcription_pass(audio_file, model_config, language, strict_mode):
     # Audio prep
     active_audio_path, is_temp = convert_audio_if_needed(audio_file)
     if not active_audio_path:
-        return False
+        return False, 0
 
     try:
         duration = get_audio_duration_seconds(active_audio_path)
@@ -382,16 +373,25 @@ def run_transcription_pass(audio_file, model_config, language, strict_mode):
         # Save
         if not text_result:
             print_step("Пустой результат транскрипции!")
-            return False
+            return False, 0
 
-        output_dir = os.path.abspath("files_done")
+        if output_strategy == "2":
+            # Рядом с файлом
+            output_dir = os.path.dirname(os.path.abspath(audio_file))
+        else:
+            # В files_done
+            output_dir = os.path.abspath("files_done")
+            if rel_path:
+                rel_dir = os.path.dirname(rel_path)
+                output_dir = os.path.join(output_dir, rel_dir)
+            
         if not os.path.exists(output_dir):
             os.makedirs(output_dir)
+            
         base_name = os.path.basename(os.path.splitext(audio_file)[0])
-        # Add suffix if provided
         final_file_name = f"{base_name}{suffix}_transcription.txt"
         out_path = os.path.join(output_dir, final_file_name)
-        out_path = get_unique_path(out_path) # Гарантируем уникальность
+        out_path = get_unique_path(out_path) 
 
         with open(out_path, "w", encoding="utf-8") as f:
             f.write(text_result)
@@ -542,37 +542,15 @@ def run_whisperx_pipeline(audio_file, hf_token=None, language=None, wx_mode='1')
 # --- Startup Logic ---
 
 def get_wx_subchoice():
-    if questionary:
-        try:
-            # Note: questionary doesn't have a built-in timeout, so we use a thread or just manual for now.
-            # But let's keep it simple for interactive feel.
-            choice = questionary.select(
-                "НАСТРОЙКА WHISPERX:",
-                choices=[
-                    questionary.Choice("Время + Спикеры (Full)", value="1"),
-                    questionary.Choice("Только Время (Быстрее)", value="2"),
-                    questionary.Choice("Только Спикеры", value="3"),
-                ],
-                default="1"
-            ).ask()
-            return choice if choice else "1"
-        except:
-            return "1"
-            
-    # Fallback to old method if no questionary
-    print("\n" + "-"*30)
-    print("НАСТРОЙКА WHISPERX: [1] Full, [2] Time, [3] Speaker")
-    timeout = 7
-    start = time.time()
-    while True:
-        remaining = int(timeout - (time.time() - start))
-        if remaining <= 0: return "1"
-        sys.stdout.write(f"\rВыбор [1-3] ({remaining}с): ")
-        sys.stdout.flush()
-        ready, _, _ = select.select([sys.stdin], [], [], 1)
-        if ready:
-            inp = sys.stdin.readline().strip()
-            return inp if inp in ['1', '2', '3'] else "1"
+    title = "НАСТРОЙКА WHISPERX (РЕЖИМ 3)"
+    choices = [
+        ("Время + Спикеры (Максимум)", "1"),
+        ("Только Время (Быстро, без разделения на роли)", "2"),
+        ("Только Спикеры (Без таймкодов)", "3"),
+    ]
+    default_idx = 0
+    return get_timed_choice(title, choices, default_idx, timeout=10)
+
 
 def get_user_choice():
     title = "ВЫБОР РЕЖИМА РАБОТЫ"
@@ -608,6 +586,15 @@ def get_language_priority():
     choice = get_timed_choice(title, choices, default_idx, timeout=10)
     return choice if choice != "1" else None
 
+def get_output_strategy():
+    title = "ВЫБОР СТРАТЕГИИ СОХРАНЕНИЯ"
+    choices = [
+        ("Стандарт: В 'files_done' + Переместить оригинал", "1"),
+        ("Рядом: Текст рядом с видео + НЕ перемещать оригинал", "2"),
+    ]
+    default_idx = 0
+    return get_timed_choice(title, choices, default_idx, timeout=10)
+
 def main():
     choice, sub_choice = get_user_choice()
     
@@ -630,29 +617,52 @@ def main():
     if language is None:
         language = get_language_priority()
     
+    # NEW Choice: Output Strategy
+    output_strategy = get_output_strategy()
+
     # Find files (Recursive)
     input_dir = "MyWhisper_to_process"
+    
+    # ПРОВЕРКА: Есть ли подпапки во входящей директории?
+    preserve_hierarchy = False
+    if os.path.exists(input_dir):
+        for root, dirs, filenames in os.walk(input_dir):
+            if root != input_dir: # Если мы внутри подкаталога
+                preserve_hierarchy = True
+                break
+    
+    if preserve_hierarchy:
+        print_step("Обнаружена структура папок. Сохранение иерархии включено.", style="bold cyan")
+
     valid_exts = ('.mp3', '.m4a', '.wav', '.ogg', '.opus', '.mp4', '.mov', '.avi', '.webm')
-    files = []
+    files_info = [] # Храним (abs_path, rel_path)
     if os.path.exists(input_dir):
         for root, dirs, filenames in os.walk(input_dir):
             for filename in filenames:
                 if filename.lower().endswith(valid_exts):
-                    files.append(os.path.join(root, filename))
-    files = sorted(list(set(files))) # Unique sorted paths
+                    abs_path = os.path.join(root, filename)
+                    rel_path = os.path.relpath(abs_path, input_dir)
+                    files_info.append((abs_path, rel_path))
     
-    if not files:
+    files_info = sorted(files_info, key=lambda x: x[1]) # Сортировка по относительному пути
+    
+    if not files_info:
         print(f"Файлы не найдены в папке {input_dir} и её подпапках.")
         return
 
-    print(f"\nНайдено файлов: {len(files)}")
-    for f in files: print(f" - {f}")
-
-    # Prepare Configurations
-    configs = []
+    print(f"\nНайдено файлов: {len(files_info)}")
+    total_duration_sec = 0
+    for f_abs, f_rel in files_info: 
+        dur = get_audio_duration_seconds(f_abs)
+        total_duration_sec += dur
+        name = f_rel if preserve_hierarchy else os.path.basename(f_abs)
+        print(f" - {name} [{format_seconds(dur)}]")
     
-    # Load Models based on choice
-    # Load token from .env (Needed for Choice 2 and 3)
+    if files_info:
+        print(f"\nОБЩАЯ ПРОДОЛЖИТЕЛЬНОСТЬ: {format_seconds(total_duration_sec)}")
+
+
+    # Load HF token
     env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
     hf_token = None
     if os.path.exists(env_path):
@@ -664,8 +674,6 @@ def main():
 
     # Prepare Configurations
     configs = []
-    
-    # Load Models based on choice
     try:
         if choice == "1":
             print_step("\nИнициализация Whisper C++ (large-v3-turbo)...")
@@ -674,57 +682,39 @@ def main():
             
         elif choice == "2":
             print_step("\nЗагрузка моделей для ТЕСТА (6 этапов)...")
-            
-            # 2.1 Cpp Turbo
             print_step("1/6 Loading CPP large-v3-turbo...")
             cpp_model = CppModel('large-v3-turbo', n_threads=6, print_realtime=False, print_progress=False)
             configs.append({'engine': 'cpp', 'model': cpp_model, 'name': 'large-v3-turbo', 'desc': '2.1 CPP-Turbo', 'suffix': '_cpp_turbo'})
             
-            # 2.2 Py Turbo
             print_step("2/6 Loading Python large-v3-turbo...")
             py_turbo = whisper.load_model("large-v3-turbo") 
             configs.append({'engine': 'py', 'model': py_turbo, 'name': 'large-v3-turbo', 'desc': '2.2 PY-Turbo', 'suffix': '_py_turbo'})
             
-            # 2.3 Py V2
             print_step("3/6 Loading Python large-v2...")
             py_v2 = whisper.load_model("large-v2")
             configs.append({'engine': 'py', 'model': py_v2, 'name': 'large-v2', 'desc': '2.3 PY-V2', 'suffix': '_py_v2'})
 
-            # 2.4 WX Full
             configs.append({'engine': 'wx', 'model': None, 'name': 'whisperx', 'desc': '2.4 WX-Full', 'suffix': '_wx_full', 'wx_mode': '1'})
-            
-            # 2.5 WX Time
             configs.append({'engine': 'wx', 'model': None, 'name': 'whisperx', 'desc': '2.5 WX-Time', 'suffix': '_wx_time', 'wx_mode': '2'})
-            
-            # 2.6 WX Speaker
             configs.append({'engine': 'wx', 'model': None, 'name': 'whisperx', 'desc': '2.6 WX-Speaker', 'suffix': '_wx_speaker', 'wx_mode': '3'})
 
-            # 2.7 MLX
             if mlx_whisper:
                 configs.append({'engine': 'mlx', 'model': None, 'name': 'large-v3-turbo', 'desc': '2.7 MLX-Turbo', 'suffix': '_mlx_turbo'})
-
-            if hf_token:
-                print_step("HF Token найден, диаризация в тестах 2.4 и 2.6 будет работать.")
-            else:
+            
+            if not hf_token:
                 print("\nВНИМАНИЕ: HF Token не найден. Диаризация в тестах будет пропущена.")
 
         elif choice == "3":
              print_step("\nРежим WhisperX выбран.")
              configs.append({'engine': 'wx', 'model': None, 'name': 'whisperx', 'desc': 'WhisperX Pipeline', 'suffix': '_whisperx', 'wx_mode': sub_choice})
-             
-             if hf_token:
-                 print_step("HF Token найден в .env")
-             else:
-                 print("\nHF Token не найден в .env. Диаризация будет пропущена.")
 
         elif choice == "4":
             if mlx_whisper:
                 print_step("\nИнициализация MLX-Whisper (large-v3-turbo)...")
                 configs.append({'engine': 'mlx', 'model': None, 'name': 'large-v3-turbo', 'desc': 'MLX-Turbo', 'suffix': ''})
             else:
-                print("\nОШИБКА: mlx-whisper не установлен. Используйте Вариант 1.")
+                print("\nОШИБКА: mlx-whisper не установлен.")
                 return
-
     except Exception as e:
         print(f"\nCRITICAL: Ошибка при загрузке моделей: {e}")
         return
@@ -745,13 +735,14 @@ def main():
             TimeElapsedColumn(),
             console=console
         ) as global_progress:
-            global_task = global_progress.add_task("ОБЩИЙ ПРОГРЕСС", total=len(files))
+            global_task = global_progress.add_task("ОБЩИЙ ПРОГРЕСС", total=len(files_info))
             
-            for audio_file in files:
+            for audio_file, rel_path in files_info:
                 fname = os.path.basename(audio_file)
-                global_progress.update(global_task, description=f"Обработка: [bold cyan]{fname[:30]}...[/]")
+                display_name = rel_path if preserve_hierarchy else fname
+                global_progress.update(global_task, description=f"Обработка: [bold cyan]{display_name[:30]}...[/]")
                 
-                console.print(Panel(f"[bold white]Файл {global_progress.tasks[0].completed + 1} из {len(files)}[/]\n[cyan]{audio_file}[/]", title="Текущая задача", border_style="blue"))
+                console.print(Panel(f"[bold white]Файл {global_progress.tasks[0].completed + 1} из {len(files_info)}[/]\n[cyan]{display_name}[/]", title="Текущая задача", border_style="blue"))
                 
                 file_success = True
                 file_stats = []
@@ -765,7 +756,14 @@ def main():
                         mode_to_use = config.get('wx_mode', '1')
                         wx_text, elapsed = run_whisperx_pipeline(audio_file, hf_token=hf_token, language=language, wx_mode=mode_to_use)
                         if wx_text:
-                            output_dir = os.path.abspath("files_done")
+                            if output_strategy == "2":
+                                output_dir = os.path.dirname(os.path.abspath(audio_file))
+                            else:
+                                output_dir = os.path.abspath("files_done")
+                                if preserve_hierarchy:
+                                    rel_dir = os.path.dirname(rel_path)
+                                    output_dir = os.path.join(output_dir, rel_dir)
+                            
                             if not os.path.exists(output_dir): os.makedirs(output_dir)
                             base = os.path.basename(os.path.splitext(audio_file)[0])
                             suffix = config.get('suffix', '_whisperx')
@@ -776,27 +774,25 @@ def main():
                             file_stats.append((config['desc'], elapsed))
                         else: file_success = False
                     else:
-                        ok, elapsed = run_transcription_pass(audio_file, config, language, strict)
+                        ok, elapsed = run_transcription_pass(
+                            audio_file, config, language, strict, 
+                            rel_path=rel_path if preserve_hierarchy else None,
+                            output_strategy=output_strategy
+                        )
                         if ok: file_stats.append((config['desc'], elapsed))
                         else: file_success = False
                 
                 all_stats.append((fname, file_stats))
-                if file_success: move_to_remove_folder(audio_file)
+                if file_success and output_strategy == "1":
+                    move_to_remove_folder(audio_file, rel_path=rel_path if preserve_hierarchy else None)
                 global_progress.advance(global_task)
 
     # --- FINAL SUMMARY FOR CHOICE 2 ---
     if choice == "2" and all_stats:
         if console:
             from rich.table import Table
-            table = Table(title="ИТОГОВЫЙ ОТЧЕТ СРАВНЕНИЯ", show_header=True, header_style="bold magenta")
-            table.add_column("Модель / Движок", style="dim", width=25)
-            table.add_column("Время (сек)", justify="right")
-            table.add_column("Время (мин)", justify="right")
-
             for fname, stats in all_stats:
                 console.print(f"\n[bold cyan]Файл:[/] [white]{fname}[/]")
-                file_table = table # Re-use or Create new per file
-                # Better to create fresh table per file or one big one? Let's do fresh per file.
                 file_table = Table(show_header=True, header_style="bold magenta")
                 file_table.add_column("Конфигурация", style="cyan", width=25)
                 file_table.add_column("Время (сек)", justify="right")
@@ -806,7 +802,6 @@ def main():
                     file_table.add_row(desc, f"{duration:.1f}", f"{duration/60:.2f}")
                 console.print(file_table)
         else:
-            # Old fallback report
             print("\n" + "="*60)
             print("ИТОГОВЫЙ ОТЧЕТ СРАВНЕНИЯ (ВРЕМЯ РАБОТЫ):")
             print("="*60)
@@ -819,7 +814,7 @@ def main():
 
     # --- FINAL CLEANUP OF INPUT DIR ---
     try:
-        if os.path.exists(input_dir):
+        if output_strategy == "1" and os.path.exists(input_dir):
             print_step("Очистка входящей папки от остатков и пустых подпапок...", style="cyan")
             for item in os.listdir(input_dir):
                 item_path = os.path.join(input_dir, item)
@@ -828,11 +823,11 @@ def main():
                         os.unlink(item_path)
                     elif os.path.isdir(item_path):
                         shutil.rmtree(item_path)
-                except:
-                    pass
+                except: pass
             print_step("Входящая папка полностью очищена", style="bold green")
-    except:
-        pass
+    except: pass
+
+    print("\nВсе задачи выполнены.")
 
     print("\nВсе задачи выполнены.")
 
