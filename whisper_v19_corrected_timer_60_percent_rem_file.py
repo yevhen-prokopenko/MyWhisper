@@ -745,6 +745,27 @@ def main():
                 file_stats = []
                 total_configs = len(configs)
                 
+                if output_strategy == "2":
+                    output_dir = os.path.dirname(os.path.abspath(audio_file))
+                    base_name = os.path.basename(os.path.splitext(audio_file)[0])
+                    all_exist = True
+                    for config in configs:
+                        suffix = config.get('suffix', '')
+                        if config['engine'] == 'wx':
+                            target_suffix = suffix if suffix else '_whisperx'
+                            target_file = os.path.join(output_dir, f"{base_name}{target_suffix}.txt")
+                        else:
+                            target_file = os.path.join(output_dir, f"{base_name}{suffix}_transcription.txt")
+                        
+                        if not os.path.exists(target_file):
+                            all_exist = False
+                            break
+                            
+                    if all_exist:
+                        console.print(f"[bold yellow]Пропуск:[/] Текстовый файл для [cyan]{fname}[/] уже существует.")
+                        global_progress.advance(global_task)
+                        continue
+                
                 for idx, config in enumerate(configs, 1):
                     if total_configs > 1:
                         console.print(f"  [bold yellow]Этап {idx}/{total_configs}: {config['desc']}[/]")
