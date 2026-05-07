@@ -42,6 +42,7 @@ try:
     import mlx_whisper
 except ImportError:
     mlx_whisper = None
+
 from tqdm import tqdm
 from datetime import datetime, timedelta
 import argparse
@@ -154,17 +155,8 @@ def print_preview(text, limit=1000):
         print("="*54 + "\n")
 
 def get_unique_path(path):
-    """Добавляет _01, _02 и т.д., если файл уже существует."""
-    if not os.path.exists(path):
-        return path
-    
-    base, ext = os.path.splitext(path)
-    counter = 1
-    while True:
-        new_path = f"{base}_{counter:02d}{ext}"
-        if not os.path.exists(new_path):
-            return new_path
-        counter += 1
+    """Возвращает тот же путь без изменений (перезапись файлов включена по просьбе пользователя)."""
+    return path
 
 def move_to_remove_folder(audio_file, rel_path=None):
     try:
@@ -275,14 +267,18 @@ def transcribe_with_python(model_instance, audio_path, language):
         result = model_instance.transcribe(audio_path)
     return result['text'].strip()
 
+    return result['text'].strip()
+
 def transcribe_with_mlx(audio_path, language):
     print_step(f"Запуск транскрипции (MLX)...")
-    result = mlx_whisper.transcribe(
-        audio_path, 
-        path_or_hf_repo="mlx-community/whisper-large-v3-turbo", 
-        language=language if language else None
-    )
-    return result['text'].strip()
+    if mlx_whisper:
+        result = mlx_whisper.transcribe(
+            audio_path, 
+            path_or_hf_repo="mlx-community/whisper-large-v3-turbo", 
+            language=language if language else None
+        )
+        return result['text'].strip()
+    return "Error: MLX not installed"
 
 def run_transcription_pass(audio_file, model_config, language, strict_mode, rel_path=None, output_strategy="1"):
     # model_config: {'engine': 'cpp'|'py', 'model': obj, 'name': str, 'suffix': str}
@@ -715,6 +711,7 @@ def main():
             else:
                 print("\nОШИБКА: mlx-whisper не установлен.")
                 return
+
     except Exception as e:
         print(f"\nCRITICAL: Ошибка при загрузке моделей: {e}")
         return

@@ -42,6 +42,11 @@ try:
     import mlx_whisper
 except ImportError:
     mlx_whisper = None
+
+try:
+    import sherpa_onnx
+except ImportError:
+    sherpa_onnx = None
 from tqdm import tqdm
 from datetime import datetime, timedelta
 import argparse
@@ -211,6 +216,10 @@ def estimate_transcription_time(audio_length, model_name, engine='py'):
             speed_factor *= 1.5
         elif engine == 'mlx':
             speed_factor *= 2.0 # MLX usually fastest on Apple Silicon
+    
+    if engine == 'parakeet':
+        # Parakeet TDT is extremely fast, ~10x to 15x real time
+        speed_factor = 12.0
 
     estimated_seconds = audio_length / speed_factor
     return estimated_seconds
@@ -277,12 +286,53 @@ def transcribe_with_python(model_instance, audio_path, language):
 
 def transcribe_with_mlx(audio_path, language):
     print_step(f"Запуск транскрипции (MLX)...")
-    result = mlx_whisper.transcribe(
-        audio_path, 
-        path_or_hf_repo="mlx-community/whisper-large-v3-turbo", 
-        language=language if language else None
-    )
-    return result['text'].strip()
+    if mlx_whisper:
+        result = mlx_whisper.transcribe(
+            audio_path, 
+            path_or_hf_repo="mlx-community/whisper-large-v3-turbo", 
+            language=language if language else None
+        )
+        return result['text'].strip()
+    return "Error: MLX not installed"
+
+def transcribe_with_parakeet(model_config, audio_path):
+    print_step(f"Запуск транскрипции (NVIDIA Parakeet TDT)...")
+    
+    recognizer = model_config['model']
+    
+    # Load audio
+    import wave
+    import numpy as np
+    
+    # We need 16kHz mono PCM for sherpa-onnx
+    # We can use ffmpeg to convert on the fly if needed, but run_transcription_pass 
+    # already calls convert_audio_if_needed which outputs 16kHz mono WAV if it was a video.
+    # However, for pure audio files it might not have converted.
+    # Let's ensure it's 16kHz mono.
+    
+    temp_wav = f"/tmp/parakeet_input_{os.getpid()}.wav"
+    try:
+        subprocess.run([
+            "ffmpeg", "-i", audio_path, 
+            "-ar", "16000", "-ac", "1", "-f", "wav", 
+            temp_wav, "-y"
+        ], check=True, capture_output=True)
+        
+        with wave.open(temp_wav, "rb") as f:
+            assert f.getnchannels() == 1
+            assert f.getsampwidth() == 2
+            assert f.getframerate() == 16000
+            samples = f.readframes(f.getnframes())
+            samples = np.frombuffer(samples, dtype=np.int16).astype(np.float32) / 32768.0
+            
+        stream = recognizer.create_stream()
+        stream.accept_waveform(16000, samples)
+        recognizer.decode_stream(stream)
+        
+        return stream.result.text.strip()
+    finally:
+        if os.path.exists(temp_wav):
+            os.remove(temp_wav)
 
 def run_transcription_pass(audio_file, model_config, language, strict_mode, rel_path=None, output_strategy="1"):
     # model_config: {'engine': 'cpp'|'py', 'model': obj, 'name': str, 'suffix': str}
@@ -329,6 +379,8 @@ def run_transcription_pass(audio_file, model_config, language, strict_mode, rel_
                             text_result = transcribe_with_cpp(model_obj, active_audio_path, language)
                         elif engine == 'mlx':
                             text_result = transcribe_with_mlx(active_audio_path, language)
+                        elif engine == 'parakeet':
+                            text_result = transcribe_with_parakeet(model_config, active_audio_path)
                         else:
                             text_result = transcribe_with_python(model_obj, active_audio_path, language)
                     finally:
@@ -361,6 +413,8 @@ def run_transcription_pass(audio_file, model_config, language, strict_mode, rel_
                 text_result = transcribe_with_cpp(model_obj, active_audio_path, language)
             elif engine == 'mlx':
                 text_result = transcribe_with_mlx(active_audio_path, language)
+            elif engine == 'parakeet':
+                text_result = transcribe_with_parakeet(model_config, active_audio_path)
             else:
                 text_result = transcribe_with_python(model_obj, active_audio_path, language)
             stop_timer.set()
@@ -559,10 +613,11 @@ def get_user_choice():
         ("Тест-сравнение: 7 моделей/этапов", "2"),
         ("WhisperX: Диаризация и точные тайминги", "3"),
         ("MLX-Whisper: Максимальная скорость (Apple Silicon)", "4"),
+        ("NVIDIA Parakeet TDT: Сверхбыстрая транскрипция (New)", "5"),
     ]
     
     if is_apple_silicon():
-        default_idx = 3 # Вариант 4
+        default_idx = 4 # Вариант 5 (Parakeet) - changed from 4
     else:
         default_idx = 0 # Вариант 1
         
@@ -701,6 +756,27 @@ def main():
             if mlx_whisper:
                 configs.append({'engine': 'mlx', 'model': None, 'name': 'large-v3-turbo', 'desc': '2.7 MLX-Turbo', 'suffix': '_mlx_turbo'})
             
+            if sherpa_onnx:
+                # We need to initialize the recognizer for the test mode too
+                # But to keep it simple, we'll just add a placeholder and init it later if needed 
+                # or just use the same logic as choice 5.
+                # Let's just add it if it's already downloaded.
+                model_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "parakeet-tdt-0.6b-v3")
+                if os.path.exists(os.path.join(model_dir, "encoder.onnx")):
+                    recognizer = sherpa_onnx.OfflineRecognizer(
+                        tokens=os.path.join(model_dir, "tokens.txt"),
+                        nemo_transducer=sherpa_onnx.OfflineNemoTransducerModelConfig(
+                            encoder=os.path.join(model_dir, "encoder.onnx"),
+                            decoder=os.path.join(model_dir, "decoder.onnx"),
+                            joiner=os.path.join(model_dir, "joiner.onnx"),
+                        ),
+                        num_threads=6,
+                        sample_rate=16000,
+                        feature_dim=80,
+                        model_type="nemo_transducer"
+                    )
+                    configs.append({'engine': 'parakeet', 'model': recognizer, 'name': 'parakeet-tdt-v3', 'desc': '2.8 Parakeet', 'suffix': '_parakeet'})
+            
             if not hf_token:
                 print("\nВНИМАНИЕ: HF Token не найден. Диаризация в тестах будет пропущена.")
 
@@ -715,6 +791,52 @@ def main():
             else:
                 print("\nОШИБКА: mlx-whisper не установлен.")
                 return
+        
+        elif choice == "5":
+            if not sherpa_onnx:
+                print("\nОШИБКА: sherpa-onnx не установлен. Установите: pip install sherpa-onnx")
+                return
+            
+            print_step("\nИнициализация NVIDIA Parakeet TDT 0.6B V3...")
+            model_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "parakeet-tdt-0.6b-v3")
+            
+            if not os.path.exists(model_dir):
+                print_step(f"Модель не найдена в {model_dir}. Начинаю загрузку...")
+                os.makedirs(model_dir, exist_ok=True)
+                # Using the standard ONNX files for Parakeet TDT
+                urls = {
+                    "encoder.onnx": "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3/resolve/main/encoder.onnx",
+                    "decoder.onnx": "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3/resolve/main/decoder.onnx",
+                    "joiner.onnx": "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3/resolve/main/joiner.onnx",
+                    "tokens.txt": "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3/resolve/main/tokens.txt"
+                }
+                import urllib.request
+                for name, url in urls.items():
+                    path = os.path.join(model_dir, name)
+                    if not os.path.exists(path):
+                        print_step(f"Загрузка {name}...")
+                        urllib.request.urlretrieve(url, path)
+            
+            recognizer = sherpa_onnx.OfflineRecognizer(
+                tokens=os.path.join(model_dir, "tokens.txt"),
+                nemo_transducer=sherpa_onnx.OfflineNemoTransducerModelConfig(
+                    encoder=os.path.join(model_dir, "encoder.onnx"),
+                    decoder=os.path.join(model_dir, "decoder.onnx"),
+                    joiner=os.path.join(model_dir, "joiner.onnx"),
+                ),
+                num_threads=6,
+                sample_rate=16000,
+                feature_dim=80,
+                model_type="nemo_transducer"
+            )
+            configs.append({
+                'engine': 'parakeet', 
+                'model': recognizer, 
+                'name': 'parakeet-tdt-v3', 
+                'desc': 'NVIDIA Parakeet TDT', 
+                'suffix': ''
+            })
+
     except Exception as e:
         print(f"\nCRITICAL: Ошибка при загрузке моделей: {e}")
         return
