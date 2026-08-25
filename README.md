@@ -14,8 +14,9 @@ An automated, interactive, multi-engine speech-to-text transcription tool optimi
     *   **Vanilla Python Whisper:** Standard Hugging Face pipeline implementation.
     *   **MLX Whisper (`mlx-whisper`):** Optimized for maximum execution speed on Apple Silicon (M-series Macs).
     *   **WhisperX:** Advanced pipeline with Voice Activity Detection (VAD), word-level alignment, and **Speaker Diarization** (speaker labeling).
-*   **Auto Audio Extraction:**
-    *   Automatically extracts audio tracks from video files (`.mp4`, `.mov`, `.avi`, `.webm`, etc.) using `ffmpeg` before transcribing.
+*   **Broad Format Support & Audio Extraction:**
+    *   Directly supports audio files (`.mp3`, `.m4a`, `.wav`, `.ogg`, `.opus`, `.qta` Apple Voice Memos, `.aac`, `.flac`).
+    *   Automatically extracts audio tracks from video files (`.mp4`, `.mov`, `.avi`, `.webm`, `.mkv`) using `ffmpeg` before transcribing.
 *   **Custom Save & Move Strategies:**
     *   **Standard Mode:** Output transcripts are saved in `files_done/` (preserving subfolder structure if applicable), and original files are moved to `files_to_remove/` to keep your workspace clean.
     *   **Adjacent Mode:** Save text files directly alongside the source media files without moving the originals.

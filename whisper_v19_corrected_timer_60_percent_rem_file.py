@@ -630,7 +630,7 @@ def main():
     if preserve_hierarchy:
         print_step("Обнаружена структура папок. Сохранение иерархии включено.", style="bold cyan")
 
-    valid_exts = ('.mp3', '.m4a', '.wav', '.ogg', '.opus', '.mp4', '.mov', '.avi', '.webm')
+    valid_exts = ('.mp3', '.m4a', '.wav', '.ogg', '.opus', '.mp4', '.mov', '.avi', '.webm', '.qta', '.aac', '.flac', '.mkv')
     files_info = [] # Храним (abs_path, rel_path)
     if os.path.exists(input_dir):
         for root, dirs, filenames in os.walk(input_dir):
