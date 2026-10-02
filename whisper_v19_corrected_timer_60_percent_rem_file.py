@@ -75,29 +75,34 @@ def is_apple_silicon():
     return platform.system() == "Darwin" and platform.machine() == "arm64"
 
 def get_timed_choice(title, options, default_index, timeout=10):
+    """Menu with auto-select timer.
+
+    Items are labelled [1], [2], ... Keys: digit = highlight item, UP/DOWN = move,
+    Enter = confirm. ANY key (even a useless one) stops the auto-select timer.
+    """
+    import re
     import time
-    import sys
     import select
-    import os
     import termios
     import tty
-    
+
     selected_index = default_index
     start_time = time.time()
     user_interacted = False
     last_state = None
-    
+
     fd = sys.stdin.fileno()
     old_settings = termios.tcgetattr(fd)
-    
+
     try:
-        # Switch terminal to character-at-a-time mode once for selection duration
+        # Character-at-a-time mode for the duration of the menu
         tty.setcbreak(fd)
-        
+        termios.tcflush(fd, termios.TCIFLUSH)  # drop keys typed before the menu appeared
+
         while True:
             elapsed = time.time() - start_time
             remaining = int(max(0, timeout - elapsed))
-            
+
             # Redraw screen only when state changes
             state = (selected_index, remaining, user_interacted)
             if state != last_state:
@@ -107,47 +112,48 @@ def get_timed_choice(title, options, default_index, timeout=10):
                 for i, (label, value) in enumerate(options):
                     prefix = " > " if i == selected_index else "   "
                     suffix = " (AUTO)" if i == default_index and not user_interacted else ""
-                    print(f"{prefix}{label}{suffix}")
+                    print(f"{prefix}[{i + 1}] {label}{suffix}")
                 print("-" * 45)
-                
+
                 if not user_interacted:
                     print(f"Auto-select in: {remaining}s")
                     print("UP/DOWN arrows or NUMBERS - select, Enter - confirm")
                 else:
-                    print("MANUAL MODE (timer paused)")
-                    print("Press Enter to confirm selection")
+                    print("MANUAL MODE (timer stopped)")
+                    print("UP/DOWN arrows or NUMBERS - select, Enter - confirm")
                 last_state = state
 
             if not user_interacted and elapsed >= timeout:
                 return options[default_index][1]
 
-            # Non-blocking input polling
-            rlist, _, _ = select.select([sys.stdin], [], [], 0.1)
-            if rlist:
-                user_interacted = True
-                char = sys.stdin.read(1)
-                
-                if char in ['\r', '\n']:
+            # Non-blocking input polling on the raw fd. We must read with os.read():
+            # sys.stdin.read(1) buffers the rest of an escape sequence ("ESC [ A")
+            # inside Python, so select() on the fd never sees it and arrow keys are lost.
+            rlist, _, _ = select.select([fd], [], [], 0.1)
+            if not rlist:
+                continue
+            data = os.read(fd, 64).decode("utf-8", errors="ignore")
+            if not data:
+                continue
+            user_interacted = True  # any key stops the timer
+
+            for key in re.findall(r"\x1b[\[O][0-9;]*[A-Za-z~]|\x1b|.", data, re.S):
+                if key in ("\r", "\n"):
                     return options[selected_index][1]
-                
-                elif char == '\x1b': # Arrow keys escape sequence
-                    r2, _, _ = select.select([sys.stdin], [], [], 0.05)
-                    if r2:
-                        seq = sys.stdin.read(2)
-                        if seq in ['[A', 'OA']: # Up
-                            selected_index = (selected_index - 1) % len(options)
-                        elif seq in ['[B', 'OB']: # Down
-                            selected_index = (selected_index + 1) % len(options)
-                
-                elif char.isdigit():
-                    val = int(char) - 1
+                elif key in ("\x1b[A", "\x1bOA"):  # Up
+                    selected_index = (selected_index - 1) % len(options)
+                elif key in ("\x1b[B", "\x1bOB"):  # Down
+                    selected_index = (selected_index + 1) % len(options)
+                elif key.isdigit():
+                    val = int(key) - 1
                     if 0 <= val < len(options):
                         selected_index = val
-            
+
     finally:
         # Always restore normal terminal settings
         termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
         print("\n")
+
 
 def print_preview(text, limit=1000):
     if not text: return
