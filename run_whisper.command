@@ -50,6 +50,9 @@ else
     }
 fi
 
+# Export PyTorch Metal (MPS) configuration to prevent artificial memory caps
+export PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.0
+
 # Run Python transcription script
 echo "Starting transcription script..."
 echo "========================================"

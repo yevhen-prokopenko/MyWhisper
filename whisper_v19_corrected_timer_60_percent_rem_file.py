@@ -1,5 +1,6 @@
 import json
 import os
+os.environ["PYTORCH_MPS_HIGH_WATERMARK_RATIO"] = "0.0"
 import subprocess
 import warnings
 import sys
@@ -539,6 +540,7 @@ def run_whisperx_pipeline(audio_file, hf_token=None, language=None, wx_mode='1')
     print_step(f"Starting WhisperX for {os.path.basename(audio_file)}...")
     try:
         import whisperx
+        from whisperx.diarize import DiarizationPipeline
         import gc
         import torch
         
@@ -546,7 +548,13 @@ def run_whisperx_pipeline(audio_file, hf_token=None, language=None, wx_mode='1')
         try:
             from omegaconf import OmegaConf, DictConfig, ListConfig
             torch.serialization.add_safe_globals([DictConfig, ListConfig])
-        except:
+        except Exception:
+            pass
+
+        try:
+            import torch.torch_version
+            torch.serialization.add_safe_globals([torch.torch_version.TorchVersion])
+        except Exception:
             pass
 
         if hasattr(torch, 'load'):
@@ -561,10 +569,41 @@ def run_whisperx_pipeline(audio_file, hf_token=None, language=None, wx_mode='1')
         print("\nERROR: whisperx library not found.")
         return None
 
-    device = "cpu"
-    compute_type = "float32" 
+    # Memory cleanup helper
+    def clean_memory():
+        gc.collect()
+        if torch.backends.mps.is_available():
+            try:
+                torch.mps.empty_cache()
+            except Exception:
+                pass
+        elif torch.cuda.is_available():
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
 
-    print_step(f"Parameters: Device={device}, Type={compute_type}")
+    # Select optimal device and compute configuration
+    if is_apple_silicon():
+        asr_device = "cpu"
+        compute_type = "int8"
+        align_device = "cpu"
+        diarize_device = "mps" if torch.backends.mps.is_available() else "cpu"
+    elif torch.cuda.is_available():
+        asr_device = "cuda"
+        compute_type = "float16"
+        align_device = "cuda"
+        diarize_device = "cuda"
+    else:
+        asr_device = "cpu"
+        compute_type = "int8"
+        align_device = "cpu"
+        diarize_device = "cpu"
+
+    model_name = "large-v3-turbo"
+    torch.set_num_threads(4)
+
+    print_step(f"Parameters: ASR={model_name} ({compute_type}), Align={align_device}, Diarize={diarize_device}")
     
     # Helper to run with a timer/spinner bar
     def run_with_timer_wx(desc, func, *args, **kwargs):
@@ -598,32 +637,105 @@ def run_whisperx_pipeline(audio_file, hf_token=None, language=None, wx_mode='1')
 
     try:
         # 1. Transcribe & VAD
-        print_step("1/3 Transcription (with VAD)...")
-        model = run_with_timer_wx("Transcription", lambda: whisperx.load_model("large-v2", device, compute_type=compute_type, language=language))
+        print_step(f"1/3 Transcription (with VAD) using {model_name} ({compute_type})...")
+        model = run_with_timer_wx("Loading ASR model", lambda: whisperx.load_model(model_name, asr_device, compute_type=compute_type, language=language, threads=4))
         audio = whisperx.load_audio(audio_file)
-        result = run_with_timer_wx("VAD processing", lambda: model.transcribe(audio, batch_size=4))
+        
+        if console:
+            with Progress(
+                SpinnerColumn(),
+                TextColumn("[bold cyan]{task.description}"),
+                BarColumn(bar_width=25),
+                TaskProgressColumn(),
+                TimeRemainingColumn(),
+                TimeElapsedColumn(),
+                console=console,
+                transient=False
+            ) as progress:
+                t_asr = progress.add_task("1/3 Transcription (ASR)", total=100)
+                
+                orig_merge = getattr(model.vad_model, "merge_chunks", None)
+                if orig_merge:
+                    def wrapped_merge(*args, **kwargs):
+                        chunks = orig_merge(*args, **kwargs)
+                        progress.update(t_asr, total=max(1, len(chunks)), completed=0)
+                        return chunks
+                    model.vad_model.merge_chunks = wrapped_merge
+
+                orig_call = model.__call__
+                def wrapped_call(inputs, *args, **kwargs):
+                    gen = orig_call(inputs, *args, **kwargs)
+                    for item in gen:
+                        progress.advance(t_asr, 1)
+                        yield item
+                model.__call__ = wrapped_call
+
+                result = model.transcribe(audio, batch_size=2)
+                model.__call__ = orig_call
+        else:
+            result = run_with_timer_wx("VAD processing & transcription", lambda: model.transcribe(audio, batch_size=2, print_progress=True))
+
         del model
-        gc.collect()
+        clean_memory()
 
         # 2. Alignment
-        print_step("2/3 Timestamp alignment...")
-        model_a, metadata = run_with_timer_wx("Loading alignment model", lambda: whisperx.load_align_model(language_code=result["language"], device=device))
-        result = run_with_timer_wx("Aligning timestamps", lambda: whisperx.align(result["segments"], model_a, metadata, audio, device, return_char_alignments=False))
+        print_step(f"2/3 Timestamp alignment (Device={align_device})...")
+        model_a, metadata = run_with_timer_wx("Loading alignment model", lambda: whisperx.load_align_model(language_code=result["language"], device=align_device))
+        
+        segments_to_align = result.get("segments", [])
+        if console and segments_to_align:
+            with Progress(
+                SpinnerColumn(),
+                TextColumn("[bold green]{task.description}"),
+                BarColumn(bar_width=25),
+                TaskProgressColumn(),
+                TimeRemainingColumn(),
+                TimeElapsedColumn(),
+                console=console,
+                transient=False
+            ) as progress:
+                t_align = progress.add_task("2/3 Timestamp alignment", total=len(segments_to_align))
+                orig_forward = model_a.forward
+                def wrapped_forward(*args, **kwargs):
+                    progress.advance(t_align, 1)
+                    return orig_forward(*args, **kwargs)
+                model_a.forward = wrapped_forward
+                result = whisperx.align(segments_to_align, model_a, metadata, audio, align_device, return_char_alignments=False)
+                model_a.forward = orig_forward
+        else:
+            result = run_with_timer_wx("Aligning timestamps", lambda: whisperx.align(result["segments"], model_a, metadata, audio, align_device, return_char_alignments=False))
+
         del model_a
-        gc.collect()
+        del metadata
+        clean_memory()
 
         # 3. Diarization (Speakers)
         should_diarize = (wx_mode in ['1', '3']) and hf_token
         if should_diarize:
-            print_step("3/3 Speaker Diarization...")
+            print_step(f"3/3 Speaker Diarization (Device={diarize_device})...")
             try:
-                diarize_model = run_with_timer_wx("Loading Diarize model", lambda: whisperx.DiarizationPipeline(use_auth_token=hf_token, device=device))
-                diarize_segments = run_with_timer_wx("Diarizing", lambda: diarize_model(audio))
+                diarize_model = run_with_timer_wx("Loading Diarize model", lambda: DiarizationPipeline(use_auth_token=hf_token, device=diarize_device))
+                try:
+                    from pyannote.audio.pipelines.utils.hook import ProgressHook
+                    orig_pipe_call = diarize_model.model.__call__
+                    with ProgressHook() as hook:
+                        def hooked_pipe_call(*args, **kwargs):
+                            kwargs["hook"] = hook
+                            return orig_pipe_call(*args, **kwargs)
+                        diarize_model.model.__call__ = hooked_pipe_call
+                        diarize_segments = diarize_model(audio)
+                    diarize_model.model.__call__ = orig_pipe_call
+                except Exception:
+                    diarize_segments = run_with_timer_wx("Diarizing", lambda: diarize_model(audio))
+
                 result = whisperx.assign_word_speakers(diarize_segments, result)
                 del diarize_model
-                gc.collect()
+                del diarize_segments
+                clean_memory()
             except Exception as e_dia:
-                print(f"  Diarization error: {e_dia}")
+                print(f"  Diarization error on {diarize_device}: {e_dia}")
+                clean_memory()
+                print("  Note: Proceeding with timestamps only to ensure transcription is saved.")
         elif wx_mode in ['1', '3'] and not hf_token:
             print_step("Skipping diarization (no HF token found).")
 
@@ -659,6 +771,8 @@ def run_whisperx_pipeline(audio_file, hf_token=None, language=None, wx_mode='1')
     except Exception as e:
         print(f"\nCRITICAL ERROR in WhisperX: {e}")
         return None, 0
+    finally:
+        clean_memory()
 
 
 # --- Interactive CLI Menus ---
