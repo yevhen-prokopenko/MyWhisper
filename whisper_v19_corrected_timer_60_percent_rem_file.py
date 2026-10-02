@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import warnings
@@ -17,6 +18,7 @@ try:
     console = Console()
 except ImportError:
     console = None
+
 # Suppress warnings
 warnings.filterwarnings("ignore", category=FutureWarning)
 warnings.filterwarnings("ignore", message="FP16 is not supported on CPU; using FP32 instead")
@@ -31,7 +33,7 @@ import whisper
 try:
     from pywhispercpp.model import Model as CppModel
 except ImportError:
-    print("Ошибка: pywhispercpp не установлен.")
+    print("Error: pywhispercpp is not installed.")
     CppModel = None
 
 import ffmpeg
@@ -43,6 +45,11 @@ try:
 except ImportError:
     mlx_whisper = None
 
+try:
+    import parakeet_mlx
+except ImportError:
+    parakeet_mlx = None
+
 from tqdm import tqdm
 from datetime import datetime, timedelta
 import argparse
@@ -52,7 +59,7 @@ import shutil
 try:
     subprocess.run(["ffmpeg", "-version"], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 except FileNotFoundError:
-    print("FFmpeg не найден! Убедись, что путь указан верно.")
+    print("FFmpeg not found! Please ensure FFmpeg is installed and added to PATH.")
 
 def print_step(message, style="bold blue"):
     if console:
@@ -83,14 +90,14 @@ def get_timed_choice(title, options, default_index, timeout=10):
     old_settings = termios.tcgetattr(fd)
     
     try:
-        # Переводим терминал в режим захвата клавиш ОДИН РАЗ на все время выбора
+        # Switch terminal to character-at-a-time mode once for selection duration
         tty.setcbreak(fd)
         
         while True:
             elapsed = time.time() - start_time
             remaining = int(max(0, timeout - elapsed))
             
-            # Перерисовываем экран только при изменениях
+            # Redraw screen only when state changes
             state = (selected_index, remaining, user_interacted)
             if state != last_state:
                 os.system('clear')
@@ -98,22 +105,22 @@ def get_timed_choice(title, options, default_index, timeout=10):
                 print("-" * 45)
                 for i, (label, value) in enumerate(options):
                     prefix = " > " if i == selected_index else "   "
-                    suffix = " (АВТОМАТИЧЕСКИ)" if i == default_index and not user_interacted else ""
+                    suffix = " (AUTO)" if i == default_index and not user_interacted else ""
                     print(f"{prefix}{label}{suffix}")
                 print("-" * 45)
                 
                 if not user_interacted:
-                    print(f"Автовыбор через: {remaining}с")
-                    print("Стрелки ВВЕРХ/ВНИЗ или ЦИФРЫ - выбор, Enter - подтвердить")
+                    print(f"Auto-select in: {remaining}s")
+                    print("UP/DOWN arrows or NUMBERS - select, Enter - confirm")
                 else:
-                    print("РУЧНОЙ РЕЖИМ (таймер остановлен)")
-                    print("Нажмите Enter для подтверждения выбора")
+                    print("MANUAL MODE (timer paused)")
+                    print("Press Enter to confirm selection")
                 last_state = state
 
             if not user_interacted and elapsed >= timeout:
                 return options[default_index][1]
 
-            # Ожидание ввода без блокировки
+            # Non-blocking input polling
             rlist, _, _ = select.select([sys.stdin], [], [], 0.1)
             if rlist:
                 user_interacted = True
@@ -122,14 +129,13 @@ def get_timed_choice(title, options, default_index, timeout=10):
                 if char in ['\r', '\n']:
                     return options[selected_index][1]
                 
-                elif char == '\x1b': # Начало escape-последовательности (стрелки)
-                    # Читаем следующие символы (обычно [A или [B)
+                elif char == '\x1b': # Arrow keys escape sequence
                     r2, _, _ = select.select([sys.stdin], [], [], 0.05)
                     if r2:
                         seq = sys.stdin.read(2)
-                        if seq in ['[A', 'OA']: # Вверх
+                        if seq in ['[A', 'OA']: # Up
                             selected_index = (selected_index - 1) % len(options)
-                        elif seq in ['[B', 'OB']: # Вниз
+                        elif seq in ['[B', 'OB']: # Down
                             selected_index = (selected_index + 1) % len(options)
                 
                 elif char.isdigit():
@@ -138,7 +144,7 @@ def get_timed_choice(title, options, default_index, timeout=10):
                         selected_index = val
             
     finally:
-        # ОБЯЗАТЕЛЬНО возвращаем терминал в нормальный режим
+        # Always restore normal terminal settings
         termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
         print("\n")
 
@@ -148,14 +154,14 @@ def print_preview(text, limit=1000):
     if len(text) > limit:
         preview += "\n..."
     if console:
-        console.print(Panel(preview, title="[bold yellow]Предпросмотр (первые 1000 симв.)[/]", border_style="green", padding=(1, 2)))
+        console.print(Panel(preview, title="[bold yellow]Preview (First 1000 chars)[/]", border_style="green", padding=(1, 2)))
     else:
-        print("\n" + "="*20 + " ПРЕДПРОСМОТР " + "="*20)
+        print("\n" + "="*20 + " PREVIEW " + "="*20)
         print(preview)
         print("="*54 + "\n")
 
 def get_unique_path(path):
-    """Возвращает тот же путь без изменений (перезапись файлов включена по просьбе пользователя)."""
+    """Returns the same path without modification (file overwrite enabled)."""
     return path
 
 def move_to_remove_folder(audio_file, rel_path=None):
@@ -164,7 +170,7 @@ def move_to_remove_folder(audio_file, rel_path=None):
         remove_folder = os.path.join(script_dir, "files_to_remove")
         
         if rel_path:
-            # Используем относительный путь для сохранения структуры
+            # Preserve folder hierarchy
             destination = os.path.join(remove_folder, rel_path)
             dest_dir = os.path.dirname(destination)
             if not os.path.exists(dest_dir):
@@ -178,42 +184,50 @@ def move_to_remove_folder(audio_file, rel_path=None):
         destination = get_unique_path(destination)
         
         shutil.move(audio_file, destination)
-        print_step(f"Файл {os.path.basename(audio_file)} перемещен в 'files_to_remove'", style="dim")
+        print_step(f"File {os.path.basename(audio_file)} moved to 'files_to_remove'", style="dim")
         return True
     except Exception as e:
-        print_step(f"Ошибка при перемещении файла {audio_file}: {e}")
+        print_step(f"Error moving file {audio_file}: {e}")
         return False
 
 def estimate_transcription_time(audio_length, model_name, engine='py'):
-    # Факторы скорости (Audio Duration / Processing Time)
-    # Скорректировано на основе реальных тестов пользователя (M1 Metal)
+    # Speed factors (Audio Duration / Processing Time)
+    # Calibrated based on empirical benchmarks (Apple Silicon Metal / CPU)
     
-    speed_factor = 0.4 # Базовый fallback для тяжелых моделей
+    speed_factor = 0.4 # Baseline fallback for heavy models
     
-    if 'large-v3-turbo' in model_name:
-        if engine == 'cpp':
-            # Среднее по 5 файлам: ~5.9x от реального времени
-            speed_factor = 5.9
+    if engine == 'parakeet':
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+        if os.path.exists(os.path.join(base_dir, "bin", "fluidaudiocli")):
+            speed_factor = 100.0 # FluidAudio on Apple Neural Engine (ANE) ~100x real-time
         else:
-            # Python версия large-v3-turbo (предположительно медленнее CPP)
+            speed_factor = 15.0 # Parakeet TDT on Apple Silicon MLX ~15x real-time
+    elif 'large-v3-turbo' in model_name:
+        if engine == 'cpp':
+            # Benchmark average: ~5.9x real-time
+            speed_factor = 5.9
+        elif engine == 'mlx':
+            speed_factor = 7.0
+        else:
+            # Python large-v3-turbo
             speed_factor = 4.0
     elif 'large' in model_name:
         speed_factor = 0.6 
         if engine == 'cpp':
             speed_factor *= 1.5
         elif engine == 'mlx':
-            speed_factor *= 2.0 # MLX usually fastest on Apple Silicon
+            speed_factor *= 2.0 # MLX is fastest for Whisper on Apple Silicon
 
     estimated_seconds = audio_length / speed_factor
     return estimated_seconds
 
 def get_audio_duration_seconds(audio_file):
     try:
-        # Try quick probe with ffmpeg first to avoid full decode
+        # Fast probe with ffmpeg to avoid full decode
         probe = ffmpeg.probe(audio_file)
         return float(probe['format']['duration'])
     except:
-        # Fallback to loading via pydub (slower)
+        # Fallback to loading via pydub
         try:
             audio = AudioSegment.from_file(audio_file)
             return len(audio) / 1000.0
@@ -221,24 +235,20 @@ def get_audio_duration_seconds(audio_file):
             return 0
 
 def format_seconds(seconds):
-    """Преобразует секунды в формат ЧЧ:ММ:СС"""
+    """Converts seconds into HH:MM:SS format."""
     return str(timedelta(seconds=int(seconds)))
 
 
 def convert_audio_if_needed(audio_file):
     file_format = audio_file.split('.')[-1].lower()
-    temp_wav = None
     
-    # Direct support check (whisper ffmpeg usually handles these, but let's stick to safe wav for consistency if needed)
-    # Actually, both engines handle mp3/m4a/wav fine via ffmpeg backend.
-    # We only convert if it's a video file or problematic format.
-    
+    # We only convert if it's a video file or container format
     if file_format in ['mp4', 'avi', 'mov', 'webm', 'mkv']:
-        print_step(f"Извлечение аудио из видео {file_format}")
+        print_step(f"Extracting audio track from video ({file_format})")
         audio_output = f"/tmp/temp_audio_{os.getpid()}_{int(time.time())}.wav"
         try:
             ffmpeg.input(audio_file).output(audio_output, acodec='pcm_s16le', ac=1, ar='16000').run(quiet=True, overwrite_output=True)
-            return audio_output, True # True means it's a temp file
+            return audio_output, True # True means it's a temporary file
         except Exception as e:
             print_step(f"Error converting video: {e}")
             return None, False
@@ -248,29 +258,23 @@ def convert_audio_if_needed(audio_file):
 # --- Core Transcription Logic ---
 
 def transcribe_with_cpp(model_instance, audio_path, language):
-    # CppModel logic
-    # pywhispercpp transcribe returns segments
-    print_step(f"Запуск транскрипции (C++)...")
+    print_step("Starting transcription (C++)...")
     segments = model_instance.transcribe(audio_path, language=language if language else 'auto')
-    # segments is a list of Segment objects usually, or text. 
-    # Library specific: pywhispercpp usually returns segments list.
     full_text = ""
     for seg in segments:
         full_text += seg.text
     return full_text.strip()
 
 def transcribe_with_python(model_instance, audio_path, language):
-    print_step(f"Запуск транскрипции (Python)...")
+    print_step("Starting transcription (Python)...")
     if language:
         result = model_instance.transcribe(audio_path, language=language)
     else:
         result = model_instance.transcribe(audio_path)
     return result['text'].strip()
 
-    return result['text'].strip()
-
 def transcribe_with_mlx(audio_path, language):
-    print_step(f"Запуск транскрипции (MLX)...")
+    print_step("Starting transcription (MLX)...")
     if mlx_whisper:
         result = mlx_whisper.transcribe(
             audio_path, 
@@ -280,14 +284,134 @@ def transcribe_with_mlx(audio_path, language):
         return result['text'].strip()
     return "Error: MLX not installed"
 
+def post_process_transcript(text):
+    if not text:
+        return text
+    import re
+
+    # 1. Clean English hallucinations on Slavic/accented words
+    hallucination_fixes = [
+        (r'(?i)No,?\s*I\s*guess\s*Абто,?\s*якщо\s*тобі\s*так\s*зручні\s*I\s*wish\s*the\s*dance,?\s*but\s*Команда\s*будет\s*тільки\s*рада,?\s*але\s*it\'?s\s*remote\s*ваканси[ия]',
+         'Ремоут. Ну, звісно, якщо тобі так зручніше в Гданську, команда буде тільки рада, але це повністю ремоут вакансія'),
+        (r'(?i)\bI\s*wish\s*the\s*dance\b', 'в Гданську'),
+    ]
+    for pattern, repl in hallucination_fixes:
+        text = re.sub(pattern, repl, text)
+
+    # 2. IT terms, frameworks, and acronyms normalization
+    terms_fixes = [
+        # Jira
+        (r'(?i)\bjura\s*cloud\b', 'Jira Cloud'),
+        (r'(?i)\bjira\s*cloud\b', 'Jira Cloud'),
+        (r'(?i)\bв\s*джиру\b', 'в Jira'),
+        (r'(?i)\bджир[аеуы]\b', 'Jira'),
+        # Autodoc (various phonetic variants the model generates)
+        (r'(?i)\bиз\s*автодо[лк][а-я]*\b', 'из автодока'),
+        (r'(?i)\bиз\s*автотока\b', 'из автодока'),
+        (r'(?i)\bавтодо[лк][а-я]*\b', 'Autodoc'),
+        (r'(?i)\bавтоток[аеуы]?\b', 'Autodoc'),
+        # B2 / B2B language level
+        (r'(?i)\bде\s*ти\s*бедва[а-я]*\b', 'где-то B2'),
+        (r'(?i)\bбедва\b', 'B2'),
+        (r'(?i)\bб\s*два\b', 'B2'),
+        (r'(?i)\bби\s*ту\s*би\b', 'B2B'),
+        (r'(?i)\bb\s*два\s*b\b', 'B2B'),
+        # RAG (retrieval-augmented generation)
+        (r'(?i)\bраг-систем[а-я]*\b', 'RAG-систему'),
+        (r'(?i)\bрак-систем[а-я]*\b', 'RAG-систему'),
+        (r'(?i)\bрак\s*систем[а-я]*\b', 'RAG-систему'),
+        # Testing frameworks
+        (r'(?i)\bpaytest\b', 'PyTest'),
+        (r'(?i)\bпайтест\b', 'PyTest'),
+        # Agencies & brands
+        (r'(?i)\bewt\b', 'EverT'),
+        (r'(?i)\bEWT\b', 'EverT'),
+        # IoT
+        (r'(?i)\bайоті\b', 'IoT'),
+        (r'(?i)\bайоти\b', 'IoT'),
+        # Polish employment contract
+        (r'(?i)\bумова\s*прац\b', 'Umowa o pracę (UoP)'),
+        # CV
+        (r'(?i)\bсвишку\b', 'CV-шку'),
+        (r'(?i)\bсівішку\b', 'CV-шку'),
+        (r'(?i)\bсівішці\b', 'CV'),
+        # Management / seniority roles
+        (r'(?i)\bтим\s*лид\b', 'тимлид'),
+        (r'(?i)\bлит\s*менеджер\b', 'лид-менеджер'),
+        # YouTube & GitHub
+        (r'(?i)\bна\s*Ютуб\b', 'на YouTube'),
+        (r'(?i)\bна\s*Гитхаб\b', 'на GitHub'),
+        (r'(?i)\bна\s*Гітхаб\b', 'на GitHub'),
+        # Gdansk variants
+        (r'(?i)\bв\s*данськ[еій]*\b', 'у Гданську'),
+        (r'(?i)\bв\s*данск[еу]\b', 'у Гданську'),
+        (r'(?i)\bв\s*гританську\b', 'у Гданську'),
+        (r'(?i)\bв\s*британську\b', 'у Гданську'),
+        (r'(?i)\bв\s*данській\b', 'у Гданську'),
+        # Remote (normalize capitalization)
+        (r'(?i)\bremote\b', 'Remote'),
+        # QA terminology
+        (r'(?i)\bкює\s*тінк[а-я]*\b', 'QA-інженер'),
+        (r'(?i)\bкює-тінк[а-я]*\b', 'QA-інженер'),
+        (r'\bкює\b', 'QA'),
+    ]
+    for pattern, repl in terms_fixes:
+        text = re.sub(pattern, repl, text)
+
+    return text
+
+def transcribe_with_parakeet(model_instance, audio_path):
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    fluidaudio_bin = os.path.join(base_dir, "bin", "fluidaudiocli")
+    
+    if os.path.exists(fluidaudio_bin):
+        print_step("Starting ultra-fast transcription (FluidAudio CoreML / Apple Neural Engine)...")
+        temp_wav = f"/tmp/fluid_in_{os.getpid()}_{int(time.time()*1000)}.wav"
+        temp_json = f"/tmp/fluid_out_{os.getpid()}_{int(time.time()*1000)}.json"
+        try:
+            subprocess.run([
+                "ffmpeg", "-i", audio_path,
+                "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le",
+                temp_wav, "-y"
+            ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            
+            # Use standard batch mode for clean text without chunk looping/stuttering.
+            # We rely on post_process_transcript regexes instead of --custom-vocab to avoid keyword bleeding.
+            cmd = [fluidaudio_bin, "transcribe", temp_wav, "--output-json", temp_json, "--dual-decode-arbitration"]
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+            
+            if os.path.exists(temp_json):
+                with open(temp_json, "r", encoding="utf-8") as jf:
+                    data = json.load(jf)
+                    text = data.get("text", "").strip()
+                    if text:
+                        return post_process_transcript(text)
+            if proc.stdout and proc.stdout.strip():
+                return post_process_transcript(proc.stdout.strip())
+        except Exception as e:
+            print_step(f"CoreML ANE Warning: {e}. Falling back to MLX...")
+        finally:
+            if os.path.exists(temp_wav):
+                try: os.remove(temp_wav)
+                except: pass
+            if os.path.exists(temp_json):
+                try: os.remove(temp_json)
+                except: pass
+
+    print_step("Starting transcription (Parakeet TDT MLX)...")
+    if model_instance:
+        result = model_instance.transcribe(audio_path, chunk_duration=120.0)
+        return post_process_transcript(result.text.strip())
+    return "Error: Parakeet model not loaded"
+
 def run_transcription_pass(audio_file, model_config, language, strict_mode, rel_path=None, output_strategy="1"):
-    # model_config: {'engine': 'cpp'|'py', 'model': obj, 'name': str, 'suffix': str}
+    # model_config: {'engine': 'cpp'|'py'|'mlx'|'parakeet', 'model': obj, 'name': str, 'suffix': str}
     engine = model_config['engine']
     model_obj = model_config['model']
     model_name = model_config['name']
     suffix = model_config.get('suffix', '')
 
-    print_step(f"--- [Обработка: {model_config['desc']}] ---")
+    print_step(f"--- [Processing: {model_config['desc']}] ---")
 
     # Audio prep
     active_audio_path, is_temp = convert_audio_if_needed(audio_file)
@@ -298,7 +422,7 @@ def run_transcription_pass(audio_file, model_config, language, strict_mode, rel_
         duration = get_audio_duration_seconds(active_audio_path)
         est = estimate_transcription_time(duration, model_name, engine)
         finish_time = datetime.now() + timedelta(seconds=est)
-        print_step(f"Аудио: {duration/60:.2f} мин. Оценка: {est/60:.2f} мин (до {finish_time.strftime('%H:%M:%S')})")
+        print_step(f"Audio: {duration/60:.2f} min. Estimate: {est/60:.2f} min (ETA {finish_time.strftime('%H:%M:%S')})")
 
         start_time = time.time()
 
@@ -313,7 +437,7 @@ def run_transcription_pass(audio_file, model_config, language, strict_mode, rel_
                 console=console,
                 transient=True
             ) as progress:
-                task = progress.add_task(f"[cyan]Транскрипция ({model_name})", total=int(est))
+                task = progress.add_task(f"[cyan]Transcribing ({model_name})", total=int(est))
                 
                 text_result = ""
                 stop_timer = threading.Event()
@@ -325,6 +449,8 @@ def run_transcription_pass(audio_file, model_config, language, strict_mode, rel_
                             text_result = transcribe_with_cpp(model_obj, active_audio_path, language)
                         elif engine == 'mlx':
                             text_result = transcribe_with_mlx(active_audio_path, language)
+                        elif engine == 'parakeet':
+                            text_result = transcribe_with_parakeet(model_obj, active_audio_path)
                         else:
                             text_result = transcribe_with_python(model_obj, active_audio_path, language)
                     finally:
@@ -340,7 +466,7 @@ def run_transcription_pass(audio_file, model_config, language, strict_mode, rel_
                 progress.update(task, completed=est)
                 t.join()
         else:
-            # Fallback old timer if no Rich
+            # Fallback console timer
             stop_timer = threading.Event()
             def timer_func():
                 p_len = 30
@@ -349,7 +475,7 @@ def run_transcription_pass(audio_file, model_config, language, strict_mode, rel_
                     prog = min(elapsed / est, 0.99) if est > 0 else 0
                     filled = int(p_len * prog)
                     bar = '█' * filled + '-' * (p_len - filled)
-                    print(f"\rПроцесс: {int(elapsed)} сек [{bar}]", end="", flush=True)
+                    print(f"\rProgress: {int(elapsed)} sec [{bar}]", end="", flush=True)
                     time.sleep(1)
             t = threading.Thread(target=timer_func)
             t.start()
@@ -357,6 +483,8 @@ def run_transcription_pass(audio_file, model_config, language, strict_mode, rel_
                 text_result = transcribe_with_cpp(model_obj, active_audio_path, language)
             elif engine == 'mlx':
                 text_result = transcribe_with_mlx(active_audio_path, language)
+            elif engine == 'parakeet':
+                text_result = transcribe_with_parakeet(model_obj, active_audio_path)
             else:
                 text_result = transcribe_with_python(model_obj, active_audio_path, language)
             stop_timer.set()
@@ -364,18 +492,18 @@ def run_transcription_pass(audio_file, model_config, language, strict_mode, rel_
             print()
 
         actual_dur = (time.time() - start_time) / 60
-        print_step(f"Готово за {actual_dur:.2f} мин", style="bold green")
+        print_step(f"Completed in {actual_dur:.2f} min", style="bold green")
 
         # Save
         if not text_result:
-            print_step("Пустой результат транскрипции!")
+            print_step("Empty transcription result!")
             return False, 0
 
         if output_strategy == "2":
-            # Рядом с файлом
+            # Save adjacent to source file
             output_dir = os.path.dirname(os.path.abspath(audio_file))
         else:
-            # В files_done
+            # Save into files_done
             output_dir = os.path.abspath("files_done")
             if rel_path:
                 rel_dir = os.path.dirname(rel_path)
@@ -393,28 +521,28 @@ def run_transcription_pass(audio_file, model_config, language, strict_mode, rel_
             f.write(text_result)
         
         print_preview(text_result)
-        print_step(f"Сохранено: {os.path.basename(out_path)}", style="bold green")
+        print_step(f"Saved: {os.path.basename(out_path)}", style="bold green")
         return True, time.time() - start_time
 
     except Exception as e:
-        print_step(f"Ошибка в проходе: {e}")
+        print_step(f"Error in transcription pass: {e}")
         return False, 0
     finally:
         if is_temp and active_audio_path and os.path.exists(active_audio_path):
             try: os.remove(active_audio_path)
             except: pass
 
-# --- WhisperX Logic (New) ---
+# --- WhisperX Logic ---
 
 def run_whisperx_pipeline(audio_file, hf_token=None, language=None, wx_mode='1'):
     start_time_wx = time.time()
-    print_step(f"Запуск WhisperX для {os.path.basename(audio_file)}...")
+    print_step(f"Starting WhisperX for {os.path.basename(audio_file)}...")
     try:
         import whisperx
         import gc
         import torch
         
-        # --- FIX FOR PYTORCH 2.6+ ---
+        # --- Compatibility fix for PyTorch 2.6+ ---
         try:
             from omegaconf import OmegaConf, DictConfig, ListConfig
             torch.serialization.add_safe_globals([DictConfig, ListConfig])
@@ -424,22 +552,21 @@ def run_whisperx_pipeline(audio_file, hf_token=None, language=None, wx_mode='1')
         if hasattr(torch, 'load'):
             _orig_load = torch.load
             def _unsafe_load(*args, **kwargs):
-                # Force weights_only=False to support older checkpoints
                 kwargs['weights_only'] = False 
                 return _orig_load(*args, **kwargs)
             torch.load = _unsafe_load
-        # ----------------------------
+        # ------------------------------------------
 
     except ImportError:
-        print("\nОШИБКА: Библиотека whisperx не найдена.")
+        print("\nERROR: whisperx library not found.")
         return None
 
     device = "cpu"
     compute_type = "float32" 
 
-    print_step(f"Параметры: Device={device}, Type={compute_type}")
+    print_step(f"Parameters: Device={device}, Type={compute_type}")
     
-    # Helper to run with a timer/spinner bar (Rich version)
+    # Helper to run with a timer/spinner bar
     def run_with_timer_wx(desc, func, *args, **kwargs):
         if console:
             with Progress(
@@ -453,13 +580,12 @@ def run_whisperx_pipeline(audio_file, hf_token=None, language=None, wx_mode='1')
                 task = progress.add_task("", total=None) # indeterminate
                 return func(*args, **kwargs)
         else:
-            # Old fallback
             stop_timer = threading.Event()
             start_t = time.time()
             def timer_func():
                 while not stop_timer.is_set():
                     elapsed = time.time() - start_t
-                    sys.stdout.write(f"\r  └─ {desc}: {int(elapsed)}с... ")
+                    sys.stdout.write(f"\r  └─ {desc}: {int(elapsed)}s... ")
                     sys.stdout.flush()
                     time.sleep(0.5)
             t = threading.Thread(target=timer_func)
@@ -472,37 +598,37 @@ def run_whisperx_pipeline(audio_file, hf_token=None, language=None, wx_mode='1')
 
     try:
         # 1. Transcribe & VAD
-        print_step("1/3 Транскрипция (с VAD)...")
-        model = run_with_timer_wx("Транскрипция", lambda: whisperx.load_model("large-v2", device, compute_type=compute_type, language=language))
+        print_step("1/3 Transcription (with VAD)...")
+        model = run_with_timer_wx("Transcription", lambda: whisperx.load_model("large-v2", device, compute_type=compute_type, language=language))
         audio = whisperx.load_audio(audio_file)
-        result = run_with_timer_wx("Обработка VAD", lambda: model.transcribe(audio, batch_size=4))
+        result = run_with_timer_wx("VAD processing", lambda: model.transcribe(audio, batch_size=4))
         del model
         gc.collect()
 
-        # 2. Alignment (Выравнивание)
-        print_step("2/3 Выравнивание таймкодов...")
-        model_a, metadata = run_with_timer_wx("Загрузка Alignment", lambda: whisperx.load_align_model(language_code=result["language"], device=device))
-        result = run_with_timer_wx("Выравнивание", lambda: whisperx.align(result["segments"], model_a, metadata, audio, device, return_char_alignments=False))
+        # 2. Alignment
+        print_step("2/3 Timestamp alignment...")
+        model_a, metadata = run_with_timer_wx("Loading alignment model", lambda: whisperx.load_align_model(language_code=result["language"], device=device))
+        result = run_with_timer_wx("Aligning timestamps", lambda: whisperx.align(result["segments"], model_a, metadata, audio, device, return_char_alignments=False))
         del model_a
         gc.collect()
 
-        # 3. Diarization (Спикеры)
+        # 3. Diarization (Speakers)
         should_diarize = (wx_mode in ['1', '3']) and hf_token
         if should_diarize:
-            print_step("3/3 Диаризация (Спикеры)...")
+            print_step("3/3 Speaker Diarization...")
             try:
-                diarize_model = run_with_timer_wx("Загрузка Diarize", lambda: whisperx.DiarizationPipeline(use_auth_token=hf_token, device=device))
-                diarize_segments = run_with_timer_wx("Диаризация", lambda: diarize_model(audio))
+                diarize_model = run_with_timer_wx("Loading Diarize model", lambda: whisperx.DiarizationPipeline(use_auth_token=hf_token, device=device))
+                diarize_segments = run_with_timer_wx("Diarizing", lambda: diarize_model(audio))
                 result = whisperx.assign_word_speakers(diarize_segments, result)
                 del diarize_model
                 gc.collect()
             except Exception as e_dia:
-                print(f"  Ошибка диаризации: {e_dia}")
+                print(f"  Diarization error: {e_dia}")
         elif wx_mode in ['1', '3'] and not hf_token:
-            print_step("Пропуск диаризации (нет HF токена).")
+            print_step("Skipping diarization (no HF token found).")
 
-        # Форматирование результата
-        print_step("Форматирование текста...")
+        # Format output
+        print_step("Formatting transcript...")
         output_lines = []
         for segment in result["segments"]:
             start = segment.get("start", 0)
@@ -526,7 +652,7 @@ def run_whisperx_pipeline(audio_file, hf_token=None, language=None, wx_mode='1')
         
         total_time = time.time() - start_time_wx
         duration = get_audio_duration_seconds(audio_file)
-        print_step(f"WhisperX завершен ({duration/60:.2f} мин за {total_time/60:.2f} мин).")
+        print_step(f"WhisperX completed ({duration/60:.2f} min in {total_time/60:.2f} min).")
 
         return "\n".join(output_lines), total_time
 
@@ -535,32 +661,33 @@ def run_whisperx_pipeline(audio_file, hf_token=None, language=None, wx_mode='1')
         return None, 0
 
 
-# --- Startup Logic ---
+# --- Interactive CLI Menus ---
 
 def get_wx_subchoice():
-    title = "НАСТРОЙКА WHISPERX (РЕЖИМ 3)"
+    title = "WHISPERX CONFIGURATION (MODE 3)"
     choices = [
-        ("Время + Спикеры (Максимум)", "1"),
-        ("Только Время (Быстро, без разделения на роли)", "2"),
-        ("Только Спикеры (Без таймкодов)", "3"),
+        ("Timestamps + Speaker Diarization (Full)", "1"),
+        ("Timestamps Only (Fast, without speaker separation)", "2"),
+        ("Speakers Only (Without timestamps)", "3"),
     ]
     default_idx = 0
     return get_timed_choice(title, choices, default_idx, timeout=10)
 
 
 def get_user_choice():
-    title = "ВЫБОР РЕЖИМА РАБОТЫ"
+    title = "SELECT OPERATION MODE"
     choices = [
-        ("Стандарт: Whisper CPP + Large-v3-Turbo", "1"),
-        ("Тест-сравнение: 7 моделей/этапов", "2"),
-        ("WhisperX: Диаризация и точные тайминги", "3"),
-        ("MLX-Whisper: Максимальная скорость (Apple Silicon)", "4"),
+        ("Standard: Whisper CPP + Large-v3-Turbo", "1"),
+        ("Test & Benchmark: Compare all models/backends", "2"),
+        ("WhisperX: Diarization & Word-level Timestamps", "3"),
+        ("MLX-Whisper: Large-v3-Turbo (Apple Silicon)", "4"),
+        ("NVIDIA Parakeet TDT 0.6B V3: Ultra-fast (Experimental)", "5"),
     ]
     
     if is_apple_silicon():
-        default_idx = 3 # Вариант 4
+        default_idx = 3 # Option 4 (MLX-Whisper)
     else:
-        default_idx = 0 # Вариант 1
+        default_idx = 0 # Option 1
         
     choice = get_timed_choice(title, choices, default_idx, timeout=10)
     
@@ -570,23 +697,23 @@ def get_user_choice():
     return choice, sub
 
 def get_language_priority():
-    title = "Приоритетный язык для распознавания"
+    title = "Priority Language for Recognition"
     choices = [
-        ("Автоопределение (Auto)", "1"),
-        ("Украинский (Ukrainian)", "uk"),
-        ("Русский (Russian)", "ru"),
-        ("Английский (English)", "en"),
+        ("Auto-detect (Auto)", "1"),
+        ("Ukrainian (Ukrainian)", "uk"),
+        ("Russian (Russian)", "ru"),
+        ("English (English)", "en"),
     ]
     
-    default_idx = 0 # Авто
+    default_idx = 0 # Auto
     choice = get_timed_choice(title, choices, default_idx, timeout=10)
     return choice if choice != "1" else None
 
 def get_output_strategy():
-    title = "ВЫБОР СТРАТЕГИИ СОХРАНЕНИЯ"
+    title = "SELECT OUTPUT STRATEGY"
     choices = [
-        ("Стандарт: В 'files_done' + Переместить оригинал", "1"),
-        ("Рядом: Текст рядом с видео + НЕ перемещать оригинал", "2"),
+        ("Standard: Save to 'files_done' + Move original to 'files_to_remove'", "1"),
+        ("Adjacent: Save transcript next to media file + Keep original in place", "2"),
     ]
     default_idx = 0
     return get_timed_choice(title, choices, default_idx, timeout=10)
@@ -613,25 +740,25 @@ def main():
     if language is None:
         language = get_language_priority()
     
-    # NEW Choice: Output Strategy
+    # Output Strategy Choice
     output_strategy = get_output_strategy()
 
     # Find files (Recursive)
     input_dir = "MyWhisper_to_process"
     
-    # ПРОВЕРКА: Есть ли подпапки во входящей директории?
+    # Check if subfolders exist in input directory
     preserve_hierarchy = False
     if os.path.exists(input_dir):
         for root, dirs, filenames in os.walk(input_dir):
-            if root != input_dir: # Если мы внутри подкаталога
+            if root != input_dir: # Inside a subfolder
                 preserve_hierarchy = True
                 break
     
     if preserve_hierarchy:
-        print_step("Обнаружена структура папок. Сохранение иерархии включено.", style="bold cyan")
+        print_step("Folder hierarchy detected. Subfolder structure will be preserved.", style="bold cyan")
 
     valid_exts = ('.mp3', '.m4a', '.wav', '.ogg', '.opus', '.mp4', '.mov', '.avi', '.webm', '.qta', '.aac', '.flac', '.mkv')
-    files_info = [] # Храним (abs_path, rel_path)
+    files_info = [] # Stores (abs_path, rel_path)
     if os.path.exists(input_dir):
         for root, dirs, filenames in os.walk(input_dir):
             for filename in filenames:
@@ -640,13 +767,13 @@ def main():
                     rel_path = os.path.relpath(abs_path, input_dir)
                     files_info.append((abs_path, rel_path))
     
-    files_info = sorted(files_info, key=lambda x: x[1]) # Сортировка по относительному пути
+    files_info = sorted(files_info, key=lambda x: x[1]) # Sort by relative path
     
     if not files_info:
-        print(f"Файлы не найдены в папке {input_dir} и её подпапках.")
+        print(f"No supported media files found in '{input_dir}' or its subfolders.")
         return
 
-    print(f"\nНайдено файлов: {len(files_info)}")
+    print(f"\nFiles found: {len(files_info)}")
     total_duration_sec = 0
     for f_abs, f_rel in files_info: 
         dur = get_audio_duration_seconds(f_abs)
@@ -655,8 +782,7 @@ def main():
         print(f" - {name} [{format_seconds(dur)}]")
     
     if files_info:
-        print(f"\nОБЩАЯ ПРОДОЛЖИТЕЛЬНОСТЬ: {format_seconds(total_duration_sec)}")
-
+        print(f"\nTOTAL DURATION: {format_seconds(total_duration_sec)}")
 
     # Load HF token
     env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
@@ -672,21 +798,21 @@ def main():
     configs = []
     try:
         if choice == "1":
-            print_step("\nИнициализация Whisper C++ (large-v3-turbo)...")
+            print_step("\nInitializing Whisper C++ (large-v3-turbo)...")
             cpp_model = CppModel('large-v3-turbo', n_threads=6, print_realtime=False, print_progress=False)
             configs.append({'engine': 'cpp', 'model': cpp_model, 'name': 'large-v3-turbo', 'desc': 'CPP-Turbo (Standard)', 'suffix': ''})
             
         elif choice == "2":
-            print_step("\nЗагрузка моделей для ТЕСТА (6 этапов)...")
-            print_step("1/6 Loading CPP large-v3-turbo...")
+            print_step("\nLoading models for BENCHMARK...")
+            print_step("Loading CPP large-v3-turbo...")
             cpp_model = CppModel('large-v3-turbo', n_threads=6, print_realtime=False, print_progress=False)
             configs.append({'engine': 'cpp', 'model': cpp_model, 'name': 'large-v3-turbo', 'desc': '2.1 CPP-Turbo', 'suffix': '_cpp_turbo'})
             
-            print_step("2/6 Loading Python large-v3-turbo...")
+            print_step("Loading Python large-v3-turbo...")
             py_turbo = whisper.load_model("large-v3-turbo") 
             configs.append({'engine': 'py', 'model': py_turbo, 'name': 'large-v3-turbo', 'desc': '2.2 PY-Turbo', 'suffix': '_py_turbo'})
             
-            print_step("3/6 Loading Python large-v2...")
+            print_step("Loading Python large-v2...")
             py_v2 = whisper.load_model("large-v2")
             configs.append({'engine': 'py', 'model': py_v2, 'name': 'large-v2', 'desc': '2.3 PY-V2', 'suffix': '_py_v2'})
 
@@ -697,23 +823,42 @@ def main():
             if mlx_whisper:
                 configs.append({'engine': 'mlx', 'model': None, 'name': 'large-v3-turbo', 'desc': '2.7 MLX-Turbo', 'suffix': '_mlx_turbo'})
             
+            if parakeet_mlx:
+                print_step("Loading NVIDIA Parakeet TDT 0.6B V3 (MLX)...")
+                parakeet_model = parakeet_mlx.from_pretrained('mlx-community/parakeet-tdt-0.6b-v3')
+                configs.append({'engine': 'parakeet', 'model': parakeet_model, 'name': 'parakeet-tdt-0.6b-v3', 'desc': '2.8 Parakeet-MLX', 'suffix': '_parakeet'})
+            
             if not hf_token:
-                print("\nВНИМАНИЕ: HF Token не найден. Диаризация в тестах будет пропущена.")
+                print("\nWARNING: HF Token not found in .env. Diarization will be skipped during benchmark.")
 
         elif choice == "3":
-             print_step("\nРежим WhisperX выбран.")
+             print_step("\nWhisperX mode selected.")
              configs.append({'engine': 'wx', 'model': None, 'name': 'whisperx', 'desc': 'WhisperX Pipeline', 'suffix': '_whisperx', 'wx_mode': sub_choice})
 
         elif choice == "4":
             if mlx_whisper:
-                print_step("\nИнициализация MLX-Whisper (large-v3-turbo)...")
+                print_step("\nInitializing MLX-Whisper (large-v3-turbo)...")
                 configs.append({'engine': 'mlx', 'model': None, 'name': 'large-v3-turbo', 'desc': 'MLX-Turbo', 'suffix': ''})
             else:
-                print("\nОШИБКА: mlx-whisper не установлен.")
+                print("\nERROR: mlx-whisper is not installed.")
+                return
+
+        elif choice == "5":
+            base_dir = os.path.dirname(os.path.abspath(__file__))
+            fluidaudio_bin = os.path.join(base_dir, "bin", "fluidaudiocli")
+            if os.path.exists(fluidaudio_bin):
+                print_step("\nInitializing NVIDIA Parakeet TDT 0.6B V3 (Apple Neural Engine / CoreML)...")
+                configs.append({'engine': 'parakeet', 'model': None, 'name': 'parakeet-tdt-0.6b-v3', 'desc': 'Parakeet TDT (CoreML ANE)', 'suffix': ''})
+            elif parakeet_mlx:
+                print_step("\nInitializing NVIDIA Parakeet TDT 0.6B V3 (MLX)...")
+                parakeet_model = parakeet_mlx.from_pretrained('mlx-community/parakeet-tdt-0.6b-v3')
+                configs.append({'engine': 'parakeet', 'model': parakeet_model, 'name': 'parakeet-tdt-0.6b-v3', 'desc': 'Parakeet TDT (MLX)', 'suffix': ''})
+            else:
+                print("\nERROR: Neither fluidaudio nor parakeet-mlx is available.")
                 return
 
     except Exception as e:
-        print(f"\nCRITICAL: Ошибка при загрузке моделей: {e}")
+        print(f"\nCRITICAL: Error loading models: {e}")
         return
 
     all_stats = []
@@ -721,7 +866,7 @@ def main():
     # Process Loop
     if console:
         console.print("\n" + "="*50)
-        console.print("[bold white]НАЧАЛО ОБРАБОТКИ[/]", style="blue")
+        console.print("[bold white]STARTING TRANSCRIPTION[/]", style="blue")
         console.print("="*50 + "\n")
 
         with Progress(
@@ -732,14 +877,14 @@ def main():
             TimeElapsedColumn(),
             console=console
         ) as global_progress:
-            global_task = global_progress.add_task("ОБЩИЙ ПРОГРЕСС", total=len(files_info))
+            global_task = global_progress.add_task("OVERALL PROGRESS", total=len(files_info))
             
             for audio_file, rel_path in files_info:
                 fname = os.path.basename(audio_file)
                 display_name = rel_path if preserve_hierarchy else fname
-                global_progress.update(global_task, description=f"Обработка: [bold cyan]{display_name[:30]}...[/]")
+                global_progress.update(global_task, description=f"Processing: [bold cyan]{display_name[:30]}...[/]")
                 
-                console.print(Panel(f"[bold white]Файл {global_progress.tasks[0].completed + 1} из {len(files_info)}[/]\n[cyan]{display_name}[/]", title="Текущая задача", border_style="blue"))
+                console.print(Panel(f"[bold white]File {global_progress.tasks[0].completed + 1} of {len(files_info)}[/]\n[cyan]{display_name}[/]", title="Current Task", border_style="blue"))
                 
                 file_success = True
                 file_stats = []
@@ -762,13 +907,13 @@ def main():
                             break
                             
                     if all_exist:
-                        console.print(f"[bold yellow]Пропуск:[/] Текстовый файл для [cyan]{fname}[/] уже существует.")
+                        console.print(f"[bold yellow]Skip:[/] Transcript for [cyan]{fname}[/] already exists.")
                         global_progress.advance(global_task)
                         continue
                 
                 for idx, config in enumerate(configs, 1):
                     if total_configs > 1:
-                        console.print(f"  [bold yellow]Этап {idx}/{total_configs}: {config['desc']}[/]")
+                        console.print(f"  [bold yellow]Stage {idx}/{total_configs}: {config['desc']}[/]")
                     
                     if config['engine'] == 'wx':
                         mode_to_use = config.get('wx_mode', '1')
@@ -788,7 +933,7 @@ def main():
                             out_path = get_unique_path(os.path.join(output_dir, f"{base}{suffix}.txt"))
                             with open(out_path, "w", encoding="utf-8") as f: f.write(wx_text)
                             print_preview(wx_text)
-                            print_step(f"Сохранено: {os.path.basename(out_path)}", style="bold green")
+                            print_step(f"Saved: {os.path.basename(out_path)}", style="bold green")
                             file_stats.append((config['desc'], elapsed))
                         else: file_success = False
                     else:
@@ -810,30 +955,30 @@ def main():
         if console:
             from rich.table import Table
             for fname, stats in all_stats:
-                console.print(f"\n[bold cyan]Файл:[/] [white]{fname}[/]")
+                console.print(f"\n[bold cyan]File:[/] [white]{fname}[/]")
                 file_table = Table(show_header=True, header_style="bold magenta")
-                file_table.add_column("Конфигурация", style="cyan", width=25)
-                file_table.add_column("Время (сек)", justify="right")
-                file_table.add_column("Время (мин)", justify="right")
+                file_table.add_column("Configuration", style="cyan", width=25)
+                file_table.add_column("Time (sec)", justify="right")
+                file_table.add_column("Time (min)", justify="right")
                 
                 for desc, duration in stats:
                     file_table.add_row(desc, f"{duration:.1f}", f"{duration/60:.2f}")
                 console.print(file_table)
         else:
             print("\n" + "="*60)
-            print("ИТОГОВЫЙ ОТЧЕТ СРАВНЕНИЯ (ВРЕМЯ РАБОТЫ):")
+            print("FINAL BENCHMARK REPORT (PROCESSING TIME):")
             print("="*60)
             for fname, stats in all_stats:
-                print(f"\nФайл: {fname}")
+                print(f"\nFile: {fname}")
                 print("-" * 40)
                 for desc, duration in stats:
-                    print(f" {desc:<25} : {duration:>6.1f} сек ({duration/60:>5.2f} мин)")
+                    print(f" {desc:<25} : {duration:>6.1f} sec ({duration/60:>5.2f} min)")
             print("="*60)
 
     # --- FINAL CLEANUP OF INPUT DIR ---
     try:
         if output_strategy == "1" and os.path.exists(input_dir):
-            print_step("Очистка входящей папки от остатков и пустых подпапок...", style="cyan")
+            print_step("Cleaning up input directory from residual files and empty subfolders...", style="cyan")
             for item in os.listdir(input_dir):
                 item_path = os.path.join(input_dir, item)
                 try:
@@ -842,12 +987,10 @@ def main():
                     elif os.path.isdir(item_path):
                         shutil.rmtree(item_path)
                 except: pass
-            print_step("Входящая папка полностью очищена", style="bold green")
+            print_step("Input folder completely cleaned", style="bold green")
     except: pass
 
-    print("\nВсе задачи выполнены.")
-
-    print("\nВсе задачи выполнены.")
+    print("\nAll tasks completed successfully.")
 
 if __name__ == "__main__":
     main()

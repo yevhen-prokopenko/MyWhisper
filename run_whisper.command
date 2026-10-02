@@ -1,77 +1,74 @@
 #!/bin/bash
 
-# Определяем директорию скрипта (это корень проекта)
+# Determine script directory (project root)
 PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
-# Полный путь к виртуальному окружению
+# Path to virtual environment
 VENV_DIR="$PROJECT_DIR/myenv"
 
-# Полный путь к Python скрипту
+# Path to Python script
 PYTHON_SCRIPT="$PROJECT_DIR/whisper_v19_corrected_timer_60_percent_rem_file.py"
 
-# Переходим в директорию проекта
+# Navigate to project directory
 cd "$PROJECT_DIR" || {
-    echo "Ошибка: не удалось перейти в директорию $PROJECT_DIR"
-    read -p "Нажмите Enter для закрытия..."
+    echo "Error: Failed to change directory to $PROJECT_DIR"
+    read -p "Press Enter to exit..."
     exit 1
 }
 
-# Проверяем наличие виртуального окружения
+# Check for virtual environment
 if [ ! -d "$VENV_DIR" ]; then
     echo "========================================"
-    echo "ПЕРВЫЙ ЗАПУСК / FIRST RUN"
+    echo "FIRST RUN SETUP"
     echo "========================================"
-    echo "Виртуальное окружение не найдено. Создаем..."
-    echo "Creating virtual environment..."
+    echo "Virtual environment not found. Creating..."
     python3 -m venv "$VENV_DIR"
     
-    # Активируем
+    # Activate
     source "$VENV_DIR/bin/activate"
     
-    echo "Установка зависимостей (это может занять несколько минут)..."
-    echo "Installing dependencies..."
+    echo "Installing dependencies (this may take a few minutes)..."
     pip install --upgrade pip
     
     if [ -f "$PROJECT_DIR/requirements.txt" ]; then
         pip install -r "$PROJECT_DIR/requirements.txt"
     else
-        echo "ВНИМАНИЕ: Файл requirements.txt не найден! Установка пакетов по умолчанию..."
+        echo "WARNING: requirements.txt not found! Installing default packages..."
         pip install openai-whisper pywhispercpp ffmpeg-python pydub tqdm omegaconf git+https://github.com/m-bain/whisperx.git
     fi
     
     echo "========================================"
-    echo "Установка завершена! Запуск..."
     echo "Setup complete! Starting..."
     echo "========================================"
 else
-    # Активируем существующее
-    echo "Активация виртуального окружения..."
+    # Activate existing venv
+    echo "Activating virtual environment..."
     source "$VENV_DIR/bin/activate" || {
-        echo "Ошибка: не удалось активировать виртуальное окружение $VENV_DIR"
-        read -p "Нажмите Enter для закрытия..."
+        echo "Error: Failed to activate virtual environment at $VENV_DIR"
+        read -p "Press Enter to exit..."
         exit 1
     }
 fi
 
-# Запускаем Python скрипт
-echo "Запуск скрипта транскрипции..."
+# Run Python transcription script
+echo "Starting transcription script..."
 echo "========================================"
 "$VENV_DIR/bin/python" "$PYTHON_SCRIPT"
 
-# Сохраняем код выхода
+# Save exit code
 EXIT_CODE=$?
 
-# Выводим сообщение о завершении
+# Print completion status
 echo "========================================"
 if [ $EXIT_CODE -eq 0 ]; then
-    echo "Скрипт успешно завершен!"
+    echo "Script finished successfully!"
 else
-    echo "Скрипт завершен с ошибкой (код: $EXIT_CODE)"
+    echo "Script finished with error (exit code: $EXIT_CODE)"
 fi
 
-# Деактивируем виртуальное окружение
+# Deactivate virtual environment
 deactivate
 
-# Оставляем терминал открытым
+# Keep terminal open
 echo ""
-read -p "Нажмите Enter для закрытия терминала..."
+read -p "Press Enter to close terminal..."

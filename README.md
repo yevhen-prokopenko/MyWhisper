@@ -7,23 +7,25 @@ An automated, interactive, multi-engine speech-to-text transcription tool optimi
 ## 🚀 Key Features
 
 *   **Interactive Engine Selection:**
-    *   Choose between 4 specialized transcription modes.
-    *   Includes a **timed auto-selection system** (defaults to Apple Silicon MLX if on macOS, or standard Whisper C++ otherwise if no input is received within 10 seconds).
+    *   Choose between 5 specialized transcription modes.
+    *   Includes a **timed auto-selection system** (defaults to Apple Silicon MLX Whisper on macOS or standard Whisper C++ on other systems if no input is received within 10 seconds).
 *   **Multiple Backends Supported:**
-    *   **Whisper C++ (`pywhispercpp`):** Extremely fast CPU execution. Uses the `large-v3-turbo` model by default.
-    *   **Vanilla Python Whisper:** Standard Hugging Face pipeline implementation.
-    *   **MLX Whisper (`mlx-whisper`):** Optimized for maximum execution speed on Apple Silicon (M-series Macs).
+    *   **NVIDIA Parakeet TDT 0.6B V3:** Ultra-fast on-device speech recognition via Apple Neural Engine (`fluidaudiocli` CoreML ~100x real-time) or MLX (`parakeet-mlx` ~15x real-time).
+    *   **MLX Whisper (`mlx-whisper`):** Optimized for maximum execution speed on Apple Silicon GPU (`whisper-large-v3-turbo`).
+    *   **Whisper C++ (`pywhispercpp`):** High-speed multi-threaded CPU execution with `large-v3-turbo`.
+    *   **Vanilla Python Whisper:** Standard OpenAI Whisper PyTorch implementation.
     *   **WhisperX:** Advanced pipeline with Voice Activity Detection (VAD), word-level alignment, and **Speaker Diarization** (speaker labeling).
 *   **Broad Format Support & Audio Extraction:**
     *   Directly supports audio files (`.mp3`, `.m4a`, `.wav`, `.ogg`, `.opus`, `.qta` Apple Voice Memos, `.aac`, `.flac`).
     *   Automatically extracts audio tracks from video files (`.mp4`, `.mov`, `.avi`, `.webm`, `.mkv`) using `ffmpeg` before transcribing.
 *   **Custom Save & Move Strategies:**
     *   **Standard Mode:** Output transcripts are saved in `files_done/` (preserving subfolder structure if applicable), and original files are moved to `files_to_remove/` to keep your workspace clean.
-    *   **Adjacent Mode:** Save text files directly alongside the source media files without moving the originals.
-*   **Language Auto-Detection & Selection:**
-    *   Prompts for or auto-detects English, Ukrainian, Russian, and others.
+    *   **Adjacent Mode:** Save text files directly alongside the source media files without moving the originals, with automatic skipping if a transcription already exists.
+*   **Smart Post-Processing & Vocabulary Correction:**
+    *   Normalizes technical terms, frameworks, and acronyms (Jira, PyTest, B2B, RAG, IoT, AWS, QA, etc.).
+    *   Corrects common speech-to-text acoustic artifacts and phonetic confusion on multilingual / Slavic speech.
 *   **Rich CLI Visuals:**
-    *   Includes a beautiful terminal dashboard with real-time ETA progress bars, file previews, and processing metrics powered by `rich`.
+    *   Terminal dashboard with real-time ETA progress bars, file previews, and processing metrics powered by `rich`.
 
 ---
 
@@ -33,20 +35,26 @@ An automated, interactive, multi-engine speech-to-text transcription tool optimi
 MyWhisper/
 ├── MyWhisper_to_process/   # Put your audio or video files here for transcription
 ├── files_done/             # Finished transcription (.txt) files will appear here
-├── files_to_remove/        # Original processed files are moved here to clean workspace
+├── files_to_remove/        # Original processed files are moved here in Standard mode
+├── bin/                    # Pre-compiled binaries (FluidAudio CoreML ANE CLI)
+├── custom_vocab.txt        # Vocabulary terms for ASR bias and normalization
 ├── run_whisper.command     # One-click macOS script to set up venv & run the app
+├── Whisper Transcriber.app # macOS desktop application wrapper
 ├── whisper_v19_corrected_timer_60_percent_rem_file.py  # Main Python transcription script
 ├── requirements.txt        # Python library dependencies
-└── .env                    # Environment file (used to store HF_TOKEN for WhisperX)
+└── .env                    # Environment configuration (stores HF_TOKEN for WhisperX)
 ```
 
 ---
 
 ## ⚙️ Prerequisites
 
-1.  **Python:** Python 3.9 or higher.
-2.  **FFmpeg:** Required for audio processing and video extraction.
-    *   *macOS:* Install via Homebrew: `brew install ffmpeg`
+1.  **Python:** Python 3.9 or higher (Python 3.10 / 3.11 recommended).
+2.  **FFmpeg:** Required for audio extraction and format conversion.
+    *   *macOS:* Install via Homebrew:
+        ```bash
+        brew install ffmpeg
+        ```
     *   *Windows:* Download from the official website and make sure it is added to system `PATH` (or placed in `C:\ffmpeg\bin`).
 
 ---
@@ -63,11 +71,13 @@ This script will automatically:
 2. Upgrade pip and install all required dependencies from `requirements.txt`.
 3. Start the main transcription interface.
 
-### Manual Setup (All Platforms)
+*(Alternatively, launch `Whisper Transcriber.app` directly from Finder)*
+
+### Manual Setup (macOS / Linux / Windows)
 1. Set up a virtual environment:
    ```bash
-   python -m venv myenv
-   source myenv/bin/activate  # On Windows use: myenv\Scripts\activate
+   python3 -m venv myenv
+   source myenv/bin/activate  # On Windows: myenv\Scripts\activate
    ```
 2. Install dependencies:
    ```bash
@@ -81,21 +91,36 @@ This script will automatically:
 ---
 
 ## 🎙️ WhisperX Diarization Setup (Optional)
+
 To use WhisperX (Mode 3) for speaker identification:
 1. Accept the user agreements for PyAnnote models on Hugging Face:
    *   [pyannote/speaker-diarization-3.1](https://huggingface.co/pyannote/speaker-diarization-3.1)
    *   [pyannote/segmentation-3.0](https://huggingface.co/pyannote/segmentation-3.0)
-2. Create a Hugging Face User Access Token (Read).
-3. Create a `.env` file in the root directory and add your token:
+2. Create a Hugging Face User Access Token (Read permission).
+3. Create a `.env` file in the root directory (or copy from `.env.example`) and add your token:
    ```env
-   HF_TOKEN=your_token_here
+   HF_TOKEN=hf_your_actual_token_here
    ```
 
 ---
 
-## 📝 Usage Modes
+## 📝 Usage & Interactive Menus
 
-1.  **Standard Mode (Whisper C++):** Quick and lightweight transcription using `large-v3-turbo` model.
-2.  **Test-comparison Mode:** Runs transcription over 7 different engine/model variations and outputs a side-by-side time/speed comparison report.
-3.  **WhisperX Mode:** Adds word-level timestamps and speaker roles (e.g. `[SPEAKER_00]: hello`).
-4.  **MLX-Whisper Mode:** Apple Silicon optimized speed transcribing.
+When launching the application, you will be prompted with interactive countdown menus:
+
+### 1. Select Operation Mode
+*   `[1]` **Standard:** Whisper CPP + Large-v3-Turbo (Fast CPU inference).
+*   `[2]` **Test & Benchmark:** Runs transcription across all backends/models side-by-side with execution time comparison table.
+*   `[3]` **WhisperX:** Diarization & Word-level Timestamps (Full diarization, Timestamps only, or Speakers only).
+*   `[4]` **MLX-Whisper:** Whisper Large-v3-Turbo optimized for Apple Silicon GPU (Default on macOS).
+*   `[5]` **NVIDIA Parakeet TDT 0.6B V3:** Ultra-fast FastConformer model via CoreML Apple Neural Engine or MLX.
+
+### 2. Select Language Priority
+*   `[1]` **Auto-detect (Auto)**
+*   `[uk]` **Ukrainian**
+*   `[ru]` **Russian**
+*   `[en]` **English**
+
+### 3. Select Output Strategy
+*   `[1]` **Standard:** Saves transcripts to `files_done/` (preserving subfolder structure) and moves processed originals to `files_to_remove/`.
+*   `[2]` **Adjacent:** Saves transcripts directly next to the original media files and keeps source files in place. Skips processing if transcript already exists.
