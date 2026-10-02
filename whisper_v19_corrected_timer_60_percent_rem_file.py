@@ -856,7 +856,7 @@ def get_speakers_choice():
     """Number of speakers for diarization. Returns 2 or None (= auto-detect)."""
     title = "NUMBER OF SPEAKERS"
     choices = [
-        ("Two speakers (dialogue: therapist + client, interview)", "2"),
+        ("Two speakers", "2"),
         ("Unknown number of speakers (auto-detect)", "auto"),
     ]
     choice = get_timed_choice(title, choices, 0, timeout=10)

@@ -115,7 +115,7 @@ When launching the application, you will be prompted with interactive countdown 
 *   `[4]` **MLX-Whisper:** Whisper Large-v3-Turbo optimized for Apple Silicon GPU (Default on macOS).
 *   `[5]` **NVIDIA Parakeet TDT 0.6B V3:** Ultra-fast FastConformer model via CoreML Apple Neural Engine or MLX.
 
-*   **WhisperX sub-menus:** after choosing Mode `[3]` you pick the output format (full / timestamps only / speakers only). For the two formats with speaker labels a further menu asks for the **number of speakers**: `[1]` **Two speakers** (default, for dialogues such as therapy sessions or interviews) or `[2]` **Unknown number** (auto-detect). Fixing the count to two prevents spurious extra speakers.
+*   **WhisperX sub-menus:** after choosing Mode `[3]` you pick the output format (full / timestamps only / speakers only). For the two formats with speaker labels a further menu asks for the **number of speakers**: `[1]` **Two speakers** (default) or `[2]` **Unknown number** (auto-detect). Fixing the count to two prevents spurious extra speakers.
 
 **Keyboard:** items are numbered `[1]`, `[2]`, ... Press a digit or use the **UP/DOWN arrows** to move the highlight and **Enter** to confirm. Pressing *any* key stops the 10-second auto-select timer.
 
