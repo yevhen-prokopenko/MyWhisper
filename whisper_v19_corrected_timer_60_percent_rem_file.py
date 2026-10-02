@@ -535,7 +535,59 @@ def run_transcription_pass(audio_file, model_config, language, strict_mode, rel_
 
 # --- WhisperX Logic ---
 
-def run_whisperx_pipeline(audio_file, hf_token=None, language=None, wx_mode='1'):
+def split_segments_by_speaker(segments):
+    """Split every segment at word-level speaker changes.
+
+    WhisperX labels a whole segment by majority overlap, so a segment that contains both
+    voices would be given to one of them. Words carry their own speaker, so we cut there.
+    A single stray word between two chunks of the same speaker is absorbed by that speaker.
+    """
+    out = []
+    for seg in segments:
+        words = seg.get("words") or []
+        if not words:
+            out.append(seg)
+            continue
+
+        last = seg.get("speaker")
+        labelled = []
+        for w in words:
+            sp = w.get("speaker") or last
+            if sp:
+                last = sp
+            labelled.append((w, sp))
+
+        groups = []  # [speaker, [words]]
+        for w, sp in labelled:
+            if groups and groups[-1][0] == sp:
+                groups[-1][1].append(w)
+            else:
+                groups.append([sp, [w]])
+
+        # absorb one-word flickers: A B A  ->  A A A
+        i = 1
+        while i < len(groups) - 1:
+            if len(groups[i][1]) == 1 and groups[i - 1][0] == groups[i + 1][0]:
+                groups[i - 1][1].extend(groups[i][1])
+                groups[i - 1][1].extend(groups[i + 1][1])
+                del groups[i:i + 2]
+            else:
+                i += 1
+
+        for sp, ws in groups:
+            timed = [w for w in ws if "start" in w and "end" in w]
+            piece = {k: v for k, v in seg.items() if k not in ("words", "speaker", "text", "start", "end")}
+            piece["start"] = timed[0]["start"] if timed else seg.get("start", 0)
+            piece["end"] = timed[-1]["end"] if timed else seg.get("end", 0)
+            piece["text"] = " ".join(w["word"].strip() for w in ws)
+            piece["words"] = ws
+            if sp:
+                piece["speaker"] = sp
+            out.append(piece)
+    return out
+
+
+def run_whisperx_pipeline(audio_file, hf_token=None, language=None, wx_mode='1', num_speakers=None):
     start_time_wx = time.time()
     print_step(f"Starting WhisperX for {os.path.basename(audio_file)}...")
     try:
@@ -712,7 +764,8 @@ def run_whisperx_pipeline(audio_file, hf_token=None, language=None, wx_mode='1')
         # 3. Diarization (Speakers)
         should_diarize = (wx_mode in ['1', '3']) and hf_token
         if should_diarize:
-            print_step(f"3/3 Speaker Diarization (Device={diarize_device})...")
+            spk_info = f"{num_speakers} speakers" if num_speakers else "auto speakers"
+            print_step(f"3/3 Speaker Diarization (Device={diarize_device}, {spk_info})...")
             try:
                 diarize_model = run_with_timer_wx("Loading Diarize model", lambda: DiarizationPipeline(use_auth_token=hf_token, device=diarize_device))
                 try:
@@ -723,12 +776,17 @@ def run_whisperx_pipeline(audio_file, hf_token=None, language=None, wx_mode='1')
                             kwargs["hook"] = hook
                             return orig_pipe_call(*args, **kwargs)
                         diarize_model.model.__call__ = hooked_pipe_call
-                        diarize_segments = diarize_model(audio)
+                        diarize_segments = diarize_model(audio, num_speakers=num_speakers)
                     diarize_model.model.__call__ = orig_pipe_call
                 except Exception:
-                    diarize_segments = run_with_timer_wx("Diarizing", lambda: diarize_model(audio))
+                    diarize_segments = run_with_timer_wx("Diarizing", lambda: diarize_model(audio, num_speakers=num_speakers))
 
-                result = whisperx.assign_word_speakers(diarize_segments, result)
+                # fill_nearest: no UNKNOWN labels for segments that miss every diarization chunk
+                try:
+                    result = whisperx.assign_word_speakers(diarize_segments, result, fill_nearest=True)
+                except TypeError:  # older whisperx without fill_nearest
+                    result = whisperx.assign_word_speakers(diarize_segments, result)
+                result["segments"] = split_segments_by_speaker(result["segments"])
                 del diarize_model
                 del diarize_segments
                 clean_memory()
@@ -788,6 +846,17 @@ def get_wx_subchoice():
     return get_timed_choice(title, choices, default_idx, timeout=10)
 
 
+def get_speakers_choice():
+    """Number of speakers for diarization. Returns 2 or None (= auto-detect)."""
+    title = "NUMBER OF SPEAKERS"
+    choices = [
+        ("Two speakers (dialogue: therapist + client, interview)", "2"),
+        ("Unknown number of speakers (auto-detect)", "auto"),
+    ]
+    choice = get_timed_choice(title, choices, 0, timeout=10)
+    return 2 if choice == "2" else None
+
+
 def get_user_choice():
     title = "SELECT OPERATION MODE"
     choices = [
@@ -806,9 +875,12 @@ def get_user_choice():
     choice = get_timed_choice(title, choices, default_idx, timeout=10)
     
     sub = None
+    num_speakers = None
     if choice == "3":
         sub = get_wx_subchoice()
-    return choice, sub
+        if sub in ("1", "3"):  # only modes that run diarization need the speaker count
+            num_speakers = get_speakers_choice()
+    return choice, sub, num_speakers
 
 def get_language_priority():
     title = "Priority Language for Recognition"
@@ -833,7 +905,7 @@ def get_output_strategy():
     return get_timed_choice(title, choices, default_idx, timeout=10)
 
 def main():
-    choice, sub_choice = get_user_choice()
+    choice, sub_choice, num_speakers = get_user_choice()
     
     # Args parsing for language only
     parser = argparse.ArgumentParser()
@@ -947,7 +1019,7 @@ def main():
 
         elif choice == "3":
              print_step("\nWhisperX mode selected.")
-             configs.append({'engine': 'wx', 'model': None, 'name': 'whisperx', 'desc': 'WhisperX Pipeline', 'suffix': '_whisperx', 'wx_mode': sub_choice})
+             configs.append({'engine': 'wx', 'model': None, 'name': 'whisperx', 'desc': 'WhisperX Pipeline', 'suffix': '_whisperx', 'wx_mode': sub_choice, 'num_speakers': num_speakers})
 
         elif choice == "4":
             if mlx_whisper:
@@ -1031,7 +1103,7 @@ def main():
                     
                     if config['engine'] == 'wx':
                         mode_to_use = config.get('wx_mode', '1')
-                        wx_text, elapsed = run_whisperx_pipeline(audio_file, hf_token=hf_token, language=language, wx_mode=mode_to_use)
+                        wx_text, elapsed = run_whisperx_pipeline(audio_file, hf_token=hf_token, language=language, wx_mode=mode_to_use, num_speakers=config.get('num_speakers'))
                         if wx_text:
                             if output_strategy == "2":
                                 output_dir = os.path.dirname(os.path.abspath(audio_file))
