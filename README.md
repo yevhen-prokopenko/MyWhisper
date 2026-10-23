@@ -10,7 +10,7 @@ An automated, interactive, multi-engine speech-to-text transcription tool optimi
     *   Choose between 5 specialized transcription modes.
     *   Includes a **timed auto-selection system** (defaults to Apple Silicon MLX Whisper on macOS or standard Whisper C++ on other systems if no input is received within 10 seconds).
 *   **Multiple Backends Supported:**
-    *   **NVIDIA Parakeet TDT 0.6B V3:** Ultra-fast on-device speech recognition via Apple Neural Engine (`fluidaudiocli` CoreML ~100x real-time) or MLX (`parakeet-mlx` ~15x real-time).
+    *   **NVIDIA Parakeet Ultra:** Moondream's post-trained Parakeet TDT 0.6B V3 (25 languages, CC-BY-4.0) on the Apple Neural Engine via `fluidaudiocli` (FluidAudio v0.17.7, CoreML). Falls back to Parakeet TDT 0.6B V3 on MLX (`parakeet-mlx`) when the CLI is missing.
     *   **MLX Whisper (`mlx-whisper`):** Optimized for maximum execution speed on Apple Silicon GPU (`whisper-large-v3-turbo`).
     *   **Whisper C++ (`pywhispercpp`):** High-speed multi-threaded CPU execution with `large-v3-turbo`.
     *   **Vanilla Python Whisper:** Standard OpenAI Whisper PyTorch implementation.
@@ -113,7 +113,7 @@ When launching the application, you will be prompted with interactive countdown 
 *   `[2]` **Test & Benchmark:** Runs transcription across all backends/models side-by-side with execution time comparison table.
 *   `[3]` **WhisperX:** Diarization & Word-level Timestamps (Full diarization, Timestamps only, or Speakers only).
 *   `[4]` **MLX-Whisper:** Whisper Large-v3-Turbo optimized for Apple Silicon GPU (Default on macOS).
-*   `[5]` **NVIDIA Parakeet TDT 0.6B V3:** Ultra-fast FastConformer model via CoreML Apple Neural Engine or MLX.
+*   `[5]` **NVIDIA Parakeet Ultra (Experimental):** Ultra-fast, 25 languages, CoreML Apple Neural Engine. Model folder: `$PARAKEET_ULTRA_DIR`, else `~/Library/Application Support/FluidAudio/Models/parakeet-ultra` (shared with Spokenly), else `parakeet-ultra-coreml` (FluidAudio downloads it on first use).
 
 *   **WhisperX sub-menus:** after choosing Mode `[3]` you pick the output format (full / timestamps only / speakers only). For the two formats with speaker labels a further menu asks for the **number of speakers**: `[1]` **Two speakers** (default) or `[2]` **Unknown number** (auto-detect). Fixing the count to two prevents spurious extra speakers.
 
@@ -128,3 +128,16 @@ When launching the application, you will be prompted with interactive countdown 
 ### 3. Select Output Strategy
 *   `[1]` **Standard:** Saves transcripts to `files_done/` (preserving subfolder structure) and moves processed originals to `files_to_remove/`.
 *   `[2]` **Adjacent:** Saves transcripts directly next to the original media files and keeps source files in place. Skips processing if transcript already exists.
+
+---
+
+## 🤖 Headless mode (for other programs)
+
+```bash
+myenv/bin/python whisper_v19_corrected_timer_60_percent_rem_file.py --headless --input voice.ogg --output voice.txt
+```
+
+*   No menus or windows; Parakeet Ultra with automatic language detection; audio or video input.
+*   Exit code `0` means the transcript was written (it is empty for silent audio). Exit code `1` means it failed, with the reason on stderr.
+*   Does not touch `MyWhisper_to_process/`, `files_done/` or `files_to_remove/`, and its temporary files are unique per process, so it can run alongside an interactive session.
+*   Used by the Telegram bot in `~/Projects/audi_to_tg`.

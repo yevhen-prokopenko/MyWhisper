@@ -5,12 +5,19 @@ import subprocess
 import warnings
 import sys
 import select
+
+# Headless mode (--headless): called by other programs (Telegram bot). No menus, no rich output,
+# Parakeet Ultra only, heavy Whisper libraries are not imported.
+HEADLESS = "--headless" in sys.argv
+
 try:
     import questionary
 except ImportError:
     questionary = None
 
 try:
+    if HEADLESS:
+        raise ImportError
     from rich.console import Console
     from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskProgressColumn, TimeElapsedColumn, TimeRemainingColumn
     from rich.panel import Panel
@@ -30,26 +37,30 @@ if platform.system() == "Windows":
     ffmpeg_path = r"C:\ffmpeg\bin"
     os.environ["PATH"] += os.pathsep + ffmpeg_path
 
-import whisper
-try:
-    from pywhispercpp.model import Model as CppModel
-except ImportError:
-    print("Error: pywhispercpp is not installed.")
-    CppModel = None
+if HEADLESS:
+    whisper = CppModel = mlx_whisper = parakeet_mlx = None
+else:
+    import whisper
+    try:
+        from pywhispercpp.model import Model as CppModel
+    except ImportError:
+        print("Error: pywhispercpp is not installed.")
+        CppModel = None
+
+    try:
+        import mlx_whisper
+    except ImportError:
+        mlx_whisper = None
+
+    try:
+        import parakeet_mlx
+    except ImportError:
+        parakeet_mlx = None
 
 import ffmpeg
 from pydub import AudioSegment
 import glob
 import time
-try:
-    import mlx_whisper
-except ImportError:
-    mlx_whisper = None
-
-try:
-    import parakeet_mlx
-except ImportError:
-    parakeet_mlx = None
 
 from tqdm import tqdm
 from datetime import datetime, timedelta
@@ -367,12 +378,22 @@ def post_process_transcript(text):
 
     return text
 
+def parakeet_ultra_model_dir():
+    """Local Parakeet Ultra CoreML folder: $PARAKEET_ULTRA_DIR, Spokenly's copy, or FluidAudio's own cache.
+    None means fluidaudiocli downloads it itself on first use."""
+    models = os.path.expanduser("~/Library/Application Support/FluidAudio/Models")
+    for d in (os.environ.get("PARAKEET_ULTRA_DIR"), os.path.join(models, "parakeet-ultra"),
+              os.path.join(models, "parakeet-ultra-coreml")):
+        if d and os.path.isdir(os.path.join(d, "Encoder.mlmodelc")):
+            return d
+    return None
+
 def transcribe_with_parakeet(model_instance, audio_path):
     base_dir = os.path.dirname(os.path.abspath(__file__))
     fluidaudio_bin = os.path.join(base_dir, "bin", "fluidaudiocli")
-    
+
     if os.path.exists(fluidaudio_bin):
-        print_step("Starting ultra-fast transcription (FluidAudio CoreML / Apple Neural Engine)...")
+        print_step("Starting ultra-fast transcription (Parakeet Ultra, FluidAudio CoreML / Apple Neural Engine)...")
         temp_wav = f"/tmp/fluid_in_{os.getpid()}_{int(time.time()*1000)}.wav"
         temp_json = f"/tmp/fluid_out_{os.getpid()}_{int(time.time()*1000)}.json"
         try:
@@ -384,7 +405,11 @@ def transcribe_with_parakeet(model_instance, audio_path):
             
             # Use standard batch mode for clean text without chunk looping/stuttering.
             # We rely on post_process_transcript regexes instead of --custom-vocab to avoid keyword bleeding.
-            cmd = [fluidaudio_bin, "transcribe", temp_wav, "--output-json", temp_json, "--dual-decode-arbitration"]
+            cmd = [fluidaudio_bin, "transcribe", temp_wav, "--output-json", temp_json, "--dual-decode-arbitration",
+                   "--model-version", "ultra"]
+            model_dir = parakeet_ultra_model_dir()
+            if model_dir:
+                cmd += ["--local-model-dir", model_dir]
             proc = subprocess.run(cmd, capture_output=True, text=True)
             
             if os.path.exists(temp_json):
@@ -393,9 +418,15 @@ def transcribe_with_parakeet(model_instance, audio_path):
                     text = data.get("text", "").strip()
                     if text:
                         return post_process_transcript(text)
+            if proc.returncode != 0:
+                raise RuntimeError(f"fluidaudiocli exit {proc.returncode}: {(proc.stderr or '').strip()[-300:]}")
             if proc.stdout and proc.stdout.strip():
                 return post_process_transcript(proc.stdout.strip())
+            if HEADLESS:
+                return ""  # silent audio
         except Exception as e:
+            if HEADLESS:
+                raise
             print_step(f"CoreML ANE Warning: {e}. Falling back to MLX...")
         finally:
             if os.path.exists(temp_wav):
@@ -405,6 +436,8 @@ def transcribe_with_parakeet(model_instance, audio_path):
                 try: os.remove(temp_json)
                 except: pass
 
+    if HEADLESS:
+        raise RuntimeError(f"fluidaudiocli not found: {fluidaudio_bin}")
     print_step("Starting transcription (Parakeet TDT MLX)...")
     if model_instance:
         result = model_instance.transcribe(audio_path, chunk_duration=120.0)
@@ -870,7 +903,7 @@ def get_user_choice():
         ("Test & Benchmark: Compare all models/backends", "2"),
         ("WhisperX: Diarization & Word-level Timestamps", "3"),
         ("MLX-Whisper: Large-v3-Turbo (Apple Silicon)", "4"),
-        ("NVIDIA Parakeet TDT 0.6B V3: Ultra-fast (Experimental)", "5"),
+        ("NVIDIA Parakeet Ultra (25 languages): Ultra-fast (Experimental)", "5"),
     ]
     
     if is_apple_silicon():
@@ -1039,10 +1072,10 @@ def main():
             base_dir = os.path.dirname(os.path.abspath(__file__))
             fluidaudio_bin = os.path.join(base_dir, "bin", "fluidaudiocli")
             if os.path.exists(fluidaudio_bin):
-                print_step("\nInitializing NVIDIA Parakeet TDT 0.6B V3 (Apple Neural Engine / CoreML)...")
-                configs.append({'engine': 'parakeet', 'model': None, 'name': 'parakeet-tdt-0.6b-v3', 'desc': 'Parakeet TDT (CoreML ANE)', 'suffix': ''})
+                print_step("\nInitializing NVIDIA Parakeet Ultra (Apple Neural Engine / CoreML)...")
+                configs.append({'engine': 'parakeet', 'model': None, 'name': 'parakeet-ultra', 'desc': 'Parakeet Ultra (CoreML ANE)', 'suffix': ''})
             elif parakeet_mlx:
-                print_step("\nInitializing NVIDIA Parakeet TDT 0.6B V3 (MLX)...")
+                print_step("\nfluidaudiocli not found: falling back to NVIDIA Parakeet TDT 0.6B V3 (MLX)...")
                 parakeet_model = parakeet_mlx.from_pretrained('mlx-community/parakeet-tdt-0.6b-v3')
                 configs.append({'engine': 'parakeet', 'model': parakeet_model, 'name': 'parakeet-tdt-0.6b-v3', 'desc': 'Parakeet TDT (MLX)', 'suffix': ''})
             else:
@@ -1184,5 +1217,27 @@ def main():
 
     print("\nAll tasks completed successfully.")
 
+def headless_main():
+    """Non-interactive run for other programs: one audio/video file in, plain-text transcript out.
+    Exit code 0 = transcript written (may be empty for silent audio), 1 = failure (message on stderr).
+    Touches no project folders, so it runs in parallel with an interactive session."""
+    parser = argparse.ArgumentParser(description="MyWhisper headless: Parakeet Ultra, auto language")
+    parser.add_argument("--headless", action="store_true")
+    parser.add_argument("--input", required=True, help="audio or video file")
+    parser.add_argument("--output", required=True, help="where to write the .txt transcript")
+    args = parser.parse_args()
+    try:
+        text = transcribe_with_parakeet(None, args.input)
+        tmp = args.output + ".part"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, args.output)
+        return 0
+    except Exception as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 1
+
 if __name__ == "__main__":
+    if HEADLESS:
+        sys.exit(headless_main())
     main()
