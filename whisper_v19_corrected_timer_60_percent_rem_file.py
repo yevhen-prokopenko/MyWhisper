@@ -388,7 +388,8 @@ def parakeet_ultra_model_dir():
             return d
     return None
 
-def transcribe_with_parakeet(model_instance, audio_path):
+def transcribe_with_parakeet(model_instance, audio_path, word_timestamps=False):
+    """Plain text, or with word_timestamps=True a dict {text, words: [{word, start, end, confidence}], duration}."""
     base_dir = os.path.dirname(os.path.abspath(__file__))
     fluidaudio_bin = os.path.join(base_dir, "bin", "fluidaudiocli")
 
@@ -410,12 +411,34 @@ def transcribe_with_parakeet(model_instance, audio_path):
             model_dir = parakeet_ultra_model_dir()
             if model_dir:
                 cmd += ["--local-model-dir", model_dir]
-            proc = subprocess.run(cmd, capture_output=True, text=True)
+            if word_timestamps:
+                cmd += ["--word-timestamps"]
+            if HEADLESS:
+                # Relay fluidaudiocli progress as "PROGRESS <0..1>" lines on stdout for the calling program.
+                # The transcript comes from the JSON, so stdout is not piped (a full pipe would block the CLI).
+                proc = subprocess.Popen(cmd + ["--progress"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                        text=True)
+                err_tail = []
+                for line in proc.stderr:
+                    if line.startswith("PROGRESS "):
+                        print(line.strip(), flush=True)
+                    else:
+                        err_tail = (err_tail + [line])[-20:]
+                proc.wait()
+                proc.stdout, proc.stderr = "", "".join(err_tail)
+            else:
+                proc = subprocess.run(cmd, capture_output=True, text=True)
             
             if os.path.exists(temp_json):
                 with open(temp_json, "r", encoding="utf-8") as jf:
                     data = json.load(jf)
                     text = data.get("text", "").strip()
+                    if word_timestamps:
+                        words = [{"word": w["word"], "start": round(w["startTime"], 3), "end": round(w["endTime"], 3),
+                                  "confidence": round(w.get("confidence", 1.0), 3)}
+                                 for w in data.get("wordTimings", [])]
+                        return {"text": post_process_transcript(text) if text else "", "words": words,
+                                "duration": data.get("durationSeconds")}
                     if text:
                         return post_process_transcript(text)
             if proc.returncode != 0:
@@ -1225,12 +1248,19 @@ def headless_main():
     parser.add_argument("--headless", action="store_true")
     parser.add_argument("--input", required=True, help="audio or video file")
     parser.add_argument("--output", required=True, help="where to write the .txt transcript")
+    parser.add_argument("--json", action="store_true",
+                        help="write JSON with word timestamps {text, words, duration} instead of plain text")
     args = parser.parse_args()
     try:
-        text = transcribe_with_parakeet(None, args.input)
+        result = transcribe_with_parakeet(None, args.input, word_timestamps=args.json)
+        if args.json and not isinstance(result, dict):  # silent audio
+            result = {"text": result, "words": [], "duration": get_audio_duration_seconds(args.input)}
         tmp = args.output + ".part"
         with open(tmp, "w", encoding="utf-8") as f:
-            f.write(text)
+            if args.json:
+                json.dump(result, f, ensure_ascii=False, indent=1)
+            else:
+                f.write(result)
         os.replace(tmp, args.output)
         return 0
     except Exception as e:
