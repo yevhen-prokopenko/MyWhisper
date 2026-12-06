@@ -101,6 +101,7 @@ def get_timed_choice(title, options, default_index, timeout=10):
     start_time = time.time()
     user_interacted = False
     last_state = None
+    pending = ""  # unfinished escape sequence carried over between reads
 
     fd = sys.stdin.fileno()
     old_settings = termios.tcgetattr(fd)
@@ -142,11 +143,22 @@ def get_timed_choice(title, options, default_index, timeout=10):
             # inside Python, so select() on the fd never sees it and arrow keys are lost.
             rlist, _, _ = select.select([fd], [], [], 0.1)
             if not rlist:
+                pending = ""  # a lone ESC with nothing after it: drop it
                 continue
             data = os.read(fd, 64).decode("utf-8", errors="ignore")
             if not data:
                 continue
             user_interacted = True  # any key stops the timer
+
+            # The terminal may deliver an arrow ("ESC [ A") in two reads; keep an
+            # unfinished escape sequence and glue it to the next read.
+            data = pending + data
+            tail = re.search(r"\x1b(?:[\[O][0-9;]*)?$", data)
+            if tail:
+                pending = tail.group(0)
+                data = data[:tail.start()]
+            else:
+                pending = ""
 
             for key in re.findall(r"\x1b[\[O][0-9;]*[A-Za-z~]|\x1b|.", data, re.S):
                 if key in ("\r", "\n"):
@@ -923,14 +935,13 @@ def get_user_choice():
     title = "SELECT OPERATION MODE"
     choices = [
         ("Standard: Whisper CPP + Large-v3-Turbo", "1"),
-        ("Test & Benchmark: Compare all models/backends", "2"),
-        ("WhisperX: Diarization & Word-level Timestamps", "3"),
-        ("MLX-Whisper: Large-v3-Turbo (Apple Silicon)", "4"),
-        ("NVIDIA Parakeet Ultra (25 languages): Ultra-fast (Experimental)", "5"),
+        ("WhisperX: Diarization & Word-level Timestamps", "2"),
+        ("MLX-Whisper: Large-v3-Turbo (Apple Silicon)", "3"),
+        ("NVIDIA Parakeet Ultra (25 languages): Ultra-fast (Experimental)", "4"),
     ]
     
     if is_apple_silicon():
-        default_idx = 3 # Option 4 (MLX-Whisper)
+        default_idx = 2 # Option 3 (MLX-Whisper)
     else:
         default_idx = 0 # Option 1
         
@@ -938,7 +949,7 @@ def get_user_choice():
     
     sub = None
     num_speakers = None
-    if choice == "3":
+    if choice == "2":
         sub = get_wx_subchoice()
         if sub in ("1", "3"):  # only modes that run diarization need the speaker count
             num_speakers = get_speakers_choice()
@@ -1051,39 +1062,10 @@ def main():
             configs.append({'engine': 'cpp', 'model': cpp_model, 'name': 'large-v3-turbo', 'desc': 'CPP-Turbo (Standard)', 'suffix': ''})
             
         elif choice == "2":
-            print_step("\nLoading models for BENCHMARK...")
-            print_step("Loading CPP large-v3-turbo...")
-            cpp_model = CppModel('large-v3-turbo', n_threads=6, print_realtime=False, print_progress=False)
-            configs.append({'engine': 'cpp', 'model': cpp_model, 'name': 'large-v3-turbo', 'desc': '2.1 CPP-Turbo', 'suffix': '_cpp_turbo'})
-            
-            print_step("Loading Python large-v3-turbo...")
-            py_turbo = whisper.load_model("large-v3-turbo") 
-            configs.append({'engine': 'py', 'model': py_turbo, 'name': 'large-v3-turbo', 'desc': '2.2 PY-Turbo', 'suffix': '_py_turbo'})
-            
-            print_step("Loading Python large-v2...")
-            py_v2 = whisper.load_model("large-v2")
-            configs.append({'engine': 'py', 'model': py_v2, 'name': 'large-v2', 'desc': '2.3 PY-V2', 'suffix': '_py_v2'})
-
-            configs.append({'engine': 'wx', 'model': None, 'name': 'whisperx', 'desc': '2.4 WX-Full', 'suffix': '_wx_full', 'wx_mode': '1'})
-            configs.append({'engine': 'wx', 'model': None, 'name': 'whisperx', 'desc': '2.5 WX-Time', 'suffix': '_wx_time', 'wx_mode': '2'})
-            configs.append({'engine': 'wx', 'model': None, 'name': 'whisperx', 'desc': '2.6 WX-Speaker', 'suffix': '_wx_speaker', 'wx_mode': '3'})
-
-            if mlx_whisper:
-                configs.append({'engine': 'mlx', 'model': None, 'name': 'large-v3-turbo', 'desc': '2.7 MLX-Turbo', 'suffix': '_mlx_turbo'})
-            
-            if parakeet_mlx:
-                print_step("Loading NVIDIA Parakeet TDT 0.6B V3 (MLX)...")
-                parakeet_model = parakeet_mlx.from_pretrained('mlx-community/parakeet-tdt-0.6b-v3')
-                configs.append({'engine': 'parakeet', 'model': parakeet_model, 'name': 'parakeet-tdt-0.6b-v3', 'desc': '2.8 Parakeet-MLX', 'suffix': '_parakeet'})
-            
-            if not hf_token:
-                print("\nWARNING: HF Token not found in .env. Diarization will be skipped during benchmark.")
-
-        elif choice == "3":
              print_step("\nWhisperX mode selected.")
              configs.append({'engine': 'wx', 'model': None, 'name': 'whisperx', 'desc': 'WhisperX Pipeline', 'suffix': '_whisperx', 'wx_mode': sub_choice, 'num_speakers': num_speakers})
 
-        elif choice == "4":
+        elif choice == "3":
             if mlx_whisper:
                 print_step("\nInitializing MLX-Whisper (large-v3-turbo)...")
                 configs.append({'engine': 'mlx', 'model': None, 'name': 'large-v3-turbo', 'desc': 'MLX-Turbo', 'suffix': ''})
@@ -1091,7 +1073,7 @@ def main():
                 print("\nERROR: mlx-whisper is not installed.")
                 return
 
-        elif choice == "5":
+        elif choice == "4":
             base_dir = os.path.dirname(os.path.abspath(__file__))
             fluidaudio_bin = os.path.join(base_dir, "bin", "fluidaudiocli")
             if os.path.exists(fluidaudio_bin):
@@ -1197,31 +1179,6 @@ def main():
                 if file_success and output_strategy == "1":
                     move_to_remove_folder(audio_file, rel_path=rel_path if preserve_hierarchy else None)
                 global_progress.advance(global_task)
-
-    # --- FINAL SUMMARY FOR CHOICE 2 ---
-    if choice == "2" and all_stats:
-        if console:
-            from rich.table import Table
-            for fname, stats in all_stats:
-                console.print(f"\n[bold cyan]File:[/] [white]{fname}[/]")
-                file_table = Table(show_header=True, header_style="bold magenta")
-                file_table.add_column("Configuration", style="cyan", width=25)
-                file_table.add_column("Time (sec)", justify="right")
-                file_table.add_column("Time (min)", justify="right")
-                
-                for desc, duration in stats:
-                    file_table.add_row(desc, f"{duration:.1f}", f"{duration/60:.2f}")
-                console.print(file_table)
-        else:
-            print("\n" + "="*60)
-            print("FINAL BENCHMARK REPORT (PROCESSING TIME):")
-            print("="*60)
-            for fname, stats in all_stats:
-                print(f"\nFile: {fname}")
-                print("-" * 40)
-                for desc, duration in stats:
-                    print(f" {desc:<25} : {duration:>6.1f} sec ({duration/60:>5.2f} min)")
-            print("="*60)
 
     # --- FINAL CLEANUP OF INPUT DIR ---
     try:

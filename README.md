@@ -110,12 +110,11 @@ When launching the application, you will be prompted with interactive countdown 
 
 ### 1. Select Operation Mode
 *   `[1]` **Standard:** Whisper CPP + Large-v3-Turbo (Fast CPU inference).
-*   `[2]` **Test & Benchmark:** Runs transcription across all backends/models side-by-side with execution time comparison table.
-*   `[3]` **WhisperX:** Diarization & Word-level Timestamps (Full diarization, Timestamps only, or Speakers only).
-*   `[4]` **MLX-Whisper:** Whisper Large-v3-Turbo optimized for Apple Silicon GPU (Default on macOS).
-*   `[5]` **NVIDIA Parakeet Ultra (Experimental):** Ultra-fast, 25 languages, CoreML Apple Neural Engine. Model folder: `$PARAKEET_ULTRA_DIR`, else `~/Library/Application Support/FluidAudio/Models/parakeet-ultra` (shared with Spokenly), else `parakeet-ultra-coreml` (FluidAudio downloads it on first use).
+*   `[2]` **WhisperX:** Diarization & Word-level Timestamps (Full diarization, Timestamps only, or Speakers only).
+*   `[3]` **MLX-Whisper:** Whisper Large-v3-Turbo optimized for Apple Silicon GPU (Default on macOS).
+*   `[4]` **NVIDIA Parakeet Ultra (Experimental):** Ultra-fast, 25 languages, CoreML Apple Neural Engine. Model folder: `$PARAKEET_ULTRA_DIR`, else `~/Library/Application Support/FluidAudio/Models/parakeet-ultra` (shared with Spokenly), else `parakeet-ultra-coreml` (FluidAudio downloads it on first use).
 
-*   **WhisperX sub-menus:** after choosing Mode `[3]` you pick the output format (full / timestamps only / speakers only). For the two formats with speaker labels a further menu asks for the **number of speakers**: `[1]` **Two speakers** (default) or `[2]` **Unknown number** (auto-detect). Fixing the count to two prevents spurious extra speakers.
+*   **WhisperX sub-menus:** after choosing Mode `[2]` you pick the output format (full / timestamps only / speakers only). For the two formats with speaker labels a further menu asks for the **number of speakers**: `[1]` **Two speakers** (default) or `[2]` **Unknown number** (auto-detect). Fixing the count to two prevents spurious extra speakers.
 
 **Keyboard:** items are numbered `[1]`, `[2]`, ... Press a digit or use the **UP/DOWN arrows** to move the highlight and **Enter** to confirm. Pressing *any* key stops the 10-second auto-select timer.
 
